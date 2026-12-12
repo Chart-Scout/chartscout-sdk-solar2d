@@ -1,12 +1,13 @@
--- A fake Solar2D for the tests: json, network, system, Runtime and timer, plus a clock the tests
--- move by hand and files kept in memory. env.launch() loads a fresh copy of chartscout.lua, as a
--- new run of the app; the files and the clock carry over, like on a real device.
+-- A fake Solar2D for the tests: json, network, system, Runtime, timer and display, plus a clock the
+-- tests move by hand and files kept in memory. env.launch() loads a fresh copy of chartscout.lua, as
+-- a new run of the app; the files and the clock carry over, like on a real device.
 
 local env = {}
 
 env.APP_ID = "csa_k3v9q2m8x4w7r1t6p5z0"
 env.STATE = "/docs/chartscout_state.json"
 env.SETTINGS = "/docs/chartscout_settings.json"
+env.CACHES = "/caches/"
 
 env.json = require("json")
 package.loaded.json = env.json
@@ -192,16 +193,44 @@ function env.offline(r)
     r.listener({ name = "networkRequest", phase = "ended", isError = true, status = -1, response = "" })
 end
 
+-- network.download(url, method, listener [, params], filename [, baseDirectory])
+env.downloads = {}
+
+function network.download(url, method, listener, params, filename, baseDir)
+    if env.networkThrows then error("network is broken") end
+    if type(params) ~= "table" then
+        params, filename, baseDir = nil, params, filename
+    end
+    local d = { url = url, method = method, listener = listener, params = params,
+        filename = filename, baseDir = baseDir or system.DocumentsDirectory }
+    env.downloads[#env.downloads + 1] = d
+    return d
+end
+
+-- Ends a download. Like Solar2D, the response body is written to the file whatever the status;
+-- isError (no network) writes nothing.
+function env.finishDownload(d, status, isError)
+    if not isError then
+        env.files[system.pathForFile(d.filename, d.baseDir)] = "image from " .. d.url
+    end
+    d.listener({
+        name = "networkRequest", phase = "ended", isError = isError == true,
+        status = isError and -1 or status,
+        response = { filename = d.filename, baseDirectory = d.baseDir },
+    })
+end
+
 ---------------------------------------------------------------------------------------------------
 -- system
 
-system = { DocumentsDirectory = "DocumentsDirectory" }
+system = { DocumentsDirectory = "DocumentsDirectory", CachesDirectory = "CachesDirectory" }
 
 function system.getInfo(key)
     return env.info[key]
 end
 
 function system.pathForFile(name, base)
+    if base == system.CachesDirectory then return env.CACHES .. name end
     if base ~= system.DocumentsDirectory then return nil end
     return "/docs/" .. name
 end
@@ -268,6 +297,7 @@ end
 -- A new run of the app: a fresh chartscout module, init called. Files and clock carry over.
 function env.launch(options, appId)
     env.requests = {}
+    env.downloads = {}
     env.timers = {}
     Runtime.listeners = {}
     package.loaded.chartscout = nil
@@ -279,6 +309,7 @@ end
 -- A fresh module without init (for calls made before init).
 function env.load()
     env.requests = {}
+    env.downloads = {}
     env.timers = {}
     Runtime.listeners = {}
     package.loaded.chartscout = nil
@@ -290,8 +321,10 @@ end
 function env.reset()
     env.files = {}
     env.requests = {}
+    env.downloads = {}
     env.timers = {}
     env.printed = {}
+    display = nil       -- tests that need the screen size set it
     env.failWrites = false
     env.networkThrows = false
     env.renameRefusesExisting = false

@@ -1,7 +1,8 @@
 # ChartScout SDK for Solar2D
 
-Usage counts, crash reports and remote settings for your Solar2D (formerly Corona SDK) app, sent to
-[ChartScout](https://chartscout.com). No identifiers of any kind, so it is safe for kids' apps.
+Usage counts, crash reports, remote settings and cross-promotion for your Solar2D (formerly Corona
+SDK) app, with [ChartScout](https://chartscout.com). No identifiers of any kind, so it is safe for
+kids' apps.
 
 One Lua file, Lua 5.1, no plugins or native code needed.
 
@@ -25,6 +26,7 @@ chartscout.init("csa_k3v9q2m8x4w7r1t6p5z0", {
     dev = true,                    -- a development build: not counted as usage (see Notes)
     baseUrl = "https://chartscout.com",
     appVersion = "1.4.2",          -- rarely needed; default system.getInfo("appVersionString")
+    store = "amazon",              -- where this build is sold (see Cross-promotion)
 })
 ```
 
@@ -61,6 +63,52 @@ end
 A getter returns the fallback when the setting is missing or has another type. Settings are for
 values and switches of features already in your app, never for new code.
 
+## Cross-promotion
+
+Show your other apps (or your website or shop) in this one. Set the promos up in ChartScout on the
+**Usage & crashes** page, **Cross-promo** tab. They come with ChartScout's answer when the app starts
+and are kept on the device, so they can be read straight after `init`, even offline.
+
+```lua
+local promo = chartscout.pickPromo()                   -- one at random by weight, or nil
+if promo then
+    chartscout.loadPromoImage(promo, function(filename, baseDir)
+        if not filename then return end                -- offline and not downloaded yet
+        local ad = display.newImageRect(filename, baseDir, promo.width, promo.height)
+        ad.x, ad.y = display.contentCenterX, display.contentCenterY
+        chartscout.promoShown(promo.id)                -- each time it appears
+        ad:addEventListener("tap", function()
+            showParentalGate(function()                -- your own gate (required in kids apps)
+                system.openURL(promo.url)
+                chartscout.promoTapped(promo.id)
+            end)
+            return true
+        end)
+    end)
+end
+```
+
+- `chartscout.getPromos()`: all of them (a list, maybe empty). Each has `id`, `url`, `weight`, `width`
+  and `height` (content units at scale 1) and `images` (`["1"]`, `["2"]`, `["4"]`: those there are).
+- `chartscout.promoImageUrl(promo, scale)`: the image address for scale 1, 2 or 4, or the nearest
+  there is; without a scale, the one for this screen. `loadPromoImage(promo, listener, scale)`
+  downloads it into `system.CachesDirectory` once and reuses the file after that; the listener gets
+  `nil` when it can't.
+- `chartscout.getLink("rateThisAppURL")`: one of the app's links for its store (`moreURL`,
+  `privacyPolicy`, ...), or `nil`.
+- `chartscout.onPromosChanged = function(promos, links) ... end`: new promos or links arrived.
+
+ChartScout shows how often each promo was shown and tapped; nothing else is sent about them. The SDK
+never opens a link itself: Apple's Kids Category and Google Play Families allow links out of the app
+only behind a parental gate, so run yours before `system.openURL`, then call `promoTapped`.
+
+Promos are set per store. By default the SDK asks for `meta` on Meta Quest; elsewhere for the store
+Solar2D's `targetAppStore` names, else `appstore` on iOS and macOS, `googleplay` on Android and
+`other` on the rest. For a build sold somewhere else, pass `store` to `init`: `appstore`,
+`googleplay`, `amazon`, `samsung`, `meta`, `steam` or `other`.
+
+Apps built before this SDK keep reading their old promo files; nothing changes for them.
+
 ## Crashes and errors
 
 Unhandled Lua errors are reported on their own (type `LuaError`), and so is an app that ended while
@@ -93,9 +141,10 @@ device first and removed only after ChartScout has received it, so nothing is lo
 
 - **Usage**, per UTC day and app version: whether this device was active that day, week and month
   (0 or 1), whether it is a new install, days since install, sessions, seconds in the foreground,
-  and counts of your own events.
+  counts of your own events, and how often each of your promos was shown and tapped.
 - **Crashes and errors**: time, app version, type, message and stack.
-- **Device**: platform (iOS, Android, Quest, Windows, macOS, ...) and OS version.
+- **Device**: platform (iOS, Android, Quest, Windows, macOS, ...), OS version, and the store the build
+  is for.
 - **Only when the app is not marked kids-safe in ChartScout**: the device model, and the last 20
   event names before a crash.
 
@@ -108,7 +157,8 @@ device first and removed only after ChartScout has received it, so nothing is lo
   them. Until the SDK first hears from ChartScout it acts as kids-safe.
 
 It stores two small files in the app's Documents directory: `chartscout_state.json` and
-`chartscout_settings.json`.
+`chartscout_settings.json` (remote settings, promos and links), and promo images you load in the
+Caches directory.
 
 ## Store privacy forms
 
@@ -161,8 +211,8 @@ self-hosted plugin guide but has not been tried in a Solar2D build.
 
 ## Tests
 
-The tests run the SDK against stand-ins for Solar2D's `json`, `network`, `system`, `Runtime` and
-`timer`. No Lua install is needed: they use [fengari](https://github.com/fengari-lua/fengari) (Lua in
+The tests run the SDK against stand-ins for Solar2D's `json`, `network`, `system`, `Runtime`,
+`timer` and `display`. No Lua install is needed: they use [fengari](https://github.com/fengari-lua/fengari) (Lua in
 JavaScript) and [luaparse](https://github.com/fstirlitz/luaparse) (to check the file is Lua 5.1),
 installed anywhere outside this repository:
 

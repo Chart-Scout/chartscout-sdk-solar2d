@@ -1,7 +1,7 @@
 --[[
-ChartScout SDK for Solar2D (formerly Corona SDK), version 1.0.0
+ChartScout SDK for Solar2D (formerly Corona SDK), version 1.1.0
 
-Usage counts, crash reports and remote settings for your app, with no identifiers:
+Usage counts, crash reports, remote settings and cross-promotion for your app, with no identifiers:
 no device ID, no advertising ID, no user ID, and no IP address kept.
 
     local chartscout = require("chartscout")
@@ -15,11 +15,15 @@ MIT License. Copyright (c) 2026 Eggroll Games, LLC.
 
 local M = {}
 
-M.VERSION = "1.0.0"
+M.VERSION = "1.1.0"
 
 -- Set to a function to hear when new remote settings arrive and differ from the stored ones:
 --   chartscout.onSettingsChanged = function(settings) ... end
 M.onSettingsChanged = nil
+
+-- Set to a function to hear when new promos or links arrive (ChartScout's promoRev changed):
+--   chartscout.onPromosChanged = function(promos, links) ... end
+M.onPromosChanged = nil
 
 local hasJson, json = pcall(require, "json")
 if not hasJson then json = nil end
@@ -45,7 +49,10 @@ local MAX_CRASHES = 20
 local MAX_CRASHES_PER_REQUEST = 10
 local MAX_EVENT_NAMES = 50
 local MAX_TRAIL = 20
+local MAX_PROMO_IDS = 20       -- promo ids counted per usage entry; past that, extra ids are dropped
+local MAX_PROMO_ID = 100       -- characters in a promo id
 local MAX_BODY = 64000         -- bytes of JSON per request (the limit is 64 KB)
+local DOWNLOAD_TIMEOUT = 30    -- seconds, for a promo image
 
 local PLATFORMS = {            -- system.getInfo("platform") to the protocol's platform
     android = "android",
@@ -66,9 +73,25 @@ local PLATFORM_NAMES = {       -- system.getInfo("platformName"), for older buil
     ["Win"] = "windows",
 }
 
+local STORES = {               -- where a build is sold: the store option and the request's store
+    appstore = true, googleplay = true, amazon = true, samsung = true,
+    meta = true, steam = true, other = true,
+}
+
+local TARGET_STORES = {        -- system.getInfo("targetAppStore") to the protocol's store
+    amazon = "amazon",
+    google = "googleplay",
+    apple = "appstore",
+    samsung = "samsung",
+}
+
+local IMAGE_TYPES = { png = true, jpg = true, jpeg = true }
+
 local S = nil           -- the running SDK, set by init
-local SETTINGS = nil    -- { rev = number or nil, values = table }, loaded on first use
+local SETTINGS = nil    -- { rev, values, promoRev, promos, links }: the settings file, loaded on first use
 local hooked = false    -- Runtime listeners added
+local downloads = {}    -- promo image file name -> listeners waiting for its download
+local seed = nil        -- pickPromo's own random generator (math.random's sequence is the app's)
 
 ---------------------------------------------------------------------------------------------------
 -- Small helpers
@@ -193,6 +216,61 @@ local function cleanStack(text)
 end
 
 ---------------------------------------------------------------------------------------------------
+-- Promos and links as the answer and the settings file hold them (anything malformed is left out)
+
+-- A promo id: 1 to 100 characters. A promo table stands for its id.
+local function cleanPromoId(id)
+    if type(id) == "table" then id = id.id end
+    if type(id) == "number" then id = tostring(id) end
+    if type(id) ~= "string" or id == "" then return nil end
+    local _, chars = string.gsub(id, "[^\128-\191]", "")    -- UTF-8 characters, not bytes
+    if chars > MAX_PROMO_ID then return nil end
+    return id
+end
+
+local function cleanPromos(list)
+    local out = {}
+    if type(list) ~= "table" then return out end
+    for _, p in ipairs(list) do
+        local id = type(p) == "table" and cleanPromoId(p.id) or nil
+        if id and type(p.url) == "string" and p.url ~= "" and type(p.images) == "table" then
+            local images, any = {}, false
+            for k, url in pairs(p.images) do
+                local scale = tonumber(k)
+                if scale and scale > 0 and type(url) == "string" and url ~= "" then
+                    images[type(k) == "string" and k or tostring(k)] = url
+                    any = true
+                end
+            end
+            if any then     -- a promo with no image can't be shown
+                local weight = tonumber(p.weight)
+                if not weight or weight ~= weight then weight = 1 end
+                out[#out + 1] = {
+                    id = id, url = p.url, weight = weight,
+                    width = tonumber(p.width), height = tonumber(p.height), images = images,
+                }
+            end
+        end
+    end
+    return out
+end
+
+local function cleanLinks(links)
+    local out = {}
+    if type(links) ~= "table" then return out end
+    for name, url in pairs(links) do
+        if type(name) == "string" and type(url) == "string" then out[name] = url end
+    end
+    return out
+end
+
+local function cleanRev(rev)
+    if type(rev) == "number" then return tostring(rev) end
+    if type(rev) == "string" then return rev end
+    return nil
+end
+
+---------------------------------------------------------------------------------------------------
 -- JSON for the request (written here so the body's shape never depends on the json library)
 
 local ESCAPES = {
@@ -238,6 +316,17 @@ local function encodeUsage(u)
         for i = 1, #names do ev[i] = jstr(names[i]) .. ":" .. jnum(u.events[names[i]]) end
         p[#p + 1] = ',"events":{' .. table.concat(ev, ",") .. "}"
     end
+    local ids = {}
+    for id in pairs(u.promos) do ids[#ids + 1] = id end
+    if #ids > 0 then
+        table.sort(ids)
+        local pr = {}
+        for i = 1, #ids do
+            local c = u.promos[ids[i]]
+            pr[i] = jstr(ids[i]) .. ':{"shown":' .. jnum(c.shown) .. ',"taps":' .. jnum(c.taps) .. "}"
+        end
+        p[#p + 1] = ',"promos":{' .. table.concat(pr, ",") .. "}"
+    end
     p[#p + 1] = "}"
     return table.concat(p)
 end
@@ -272,7 +361,8 @@ local function encodeHead(kidsSafe)
         p[#p + 1] = ',"model":'
         p[#p + 1] = jstr(S.model)
     end
-    p[#p + 1] = "}"
+    p[#p + 1] = '},"store":'      -- asks for this store's promos and links
+    p[#p + 1] = jstr(S.store)
     return table.concat(p)
 end
 
@@ -343,15 +433,29 @@ local function writeJson(name, value)
     return true
 end
 
+-- The settings file holds the remote settings and, next to them, the promos and links.
 local function loadSettings()
     if SETTINGS then return SETTINGS end
     local stored = readJson(SETTINGS_FILE)
-    SETTINGS = { values = {} }
-    if type(stored) == "table" and type(stored.settings) == "table" then
-        SETTINGS.values = stored.settings
-        SETTINGS.rev = tonumber(stored.rev)
+    SETTINGS = { values = {}, promos = {}, links = {} }
+    if type(stored) == "table" then
+        if type(stored.settings) == "table" then
+            SETTINGS.values = stored.settings
+            SETTINGS.rev = tonumber(stored.rev)
+        end
+        SETTINGS.promoRev = cleanRev(stored.promoRev)
+        SETTINGS.promos = cleanPromos(stored.promos)
+        SETTINGS.links = cleanLinks(stored.links)
     end
     return SETTINGS
+end
+
+local function saveSettings()
+    local s = SETTINGS
+    local ok = writeJson(SETTINGS_FILE, {
+        rev = s.rev, settings = s.values, promoRev = s.promoRev, promos = s.promos, links = s.links,
+    })
+    if not ok then log("could not write " .. SETTINGS_FILE) end
 end
 
 local function num(v, fallback)
@@ -390,11 +494,18 @@ local function loadState()
                     id = num(u.id, 0), day = u.day, version = u.version,
                     active = num(u.active, 0), week = num(u.week, 0), month = num(u.month, 0),
                     new = num(u.new, 0), age = num(u.age, nil),
-                    sessions = num(u.sessions, 0), seconds = num(u.seconds, 0), events = {},
+                    sessions = num(u.sessions, 0), seconds = num(u.seconds, 0), events = {}, promos = {},
                 }
                 if type(u.events) == "table" then
                     for name, n in pairs(u.events) do
                         if type(name) == "string" and tonumber(n) then e.events[name] = tonumber(n) end
+                    end
+                end
+                if type(u.promos) == "table" then
+                    for id, c in pairs(u.promos) do
+                        if type(id) == "string" and type(c) == "table" then
+                            e.promos[id] = { shown = num(c.shown, 0), taps = num(c.taps, 0) }
+                        end
                     end
                 end
                 clean.usage[#clean.usage + 1] = e
@@ -490,7 +601,7 @@ local function usageFor(dn)
         e = {
             id = st.nextId, day = day, version = S.version,
             active = 0, week = 0, month = 0, new = 0,
-            sessions = 0, seconds = 0, events = {},
+            sessions = 0, seconds = 0, events = {}, promos = {},
         }
         st.usage[#st.usage + 1] = e
     end
@@ -558,6 +669,21 @@ local function countEvent(e, name)
     end
 end
 
+-- field: "shown" or "taps". At most 20 ids per entry; past that, extra ids are dropped.
+local function countPromo(e, id, field)
+    local c = e.promos[id]
+    if not c then
+        if countKeys(e.promos) >= MAX_PROMO_IDS then
+            log('promo "' .. id .. '" not counted: at most ' .. MAX_PROMO_IDS .. " promos a day")
+            return false
+        end
+        c = { shown = 0, taps = 0 }
+        e.promos[id] = c
+    end
+    c[field] = c[field] + 1
+    return true
+end
+
 ---------------------------------------------------------------------------------------------------
 -- Crashes
 
@@ -604,12 +730,13 @@ local function oldestFirst(a, b)
 end
 
 local function snapshot(u)
-    local events = {}
+    local events, promos = {}, {}
     for k, v in pairs(u.events) do events[k] = v end
+    for id, c in pairs(u.promos) do promos[id] = { shown = c.shown, taps = c.taps } end
     return {
         id = u.id, day = u.day, version = u.version,
         active = u.active, week = u.week, month = u.month, new = u.new, age = u.age,
-        sessions = u.sessions, seconds = math.min(DAY, u.seconds), events = events,
+        sessions = u.sessions, seconds = math.min(DAY, u.seconds), events = events, promos = promos,
     }
 end
 
@@ -665,6 +792,14 @@ local function removeSent(req)
                     local left = (e.events[name] or 0) - n
                     if left > 0 then e.events[name] = left else e.events[name] = nil end
                 end
+                for id, c in pairs(s.promos) do
+                    local left = e.promos[id]
+                    if left then
+                        left.shown = math.max(0, left.shown - c.shown)
+                        left.taps = math.max(0, left.taps - c.taps)
+                        if left.shown == 0 and left.taps == 0 then e.promos[id] = nil end
+                    end
+                end
                 if s.active == 1 then
                     e.active = 0
                     e.age = nil
@@ -673,7 +808,8 @@ local function removeSent(req)
                 if s.month == 1 then e.month = 0 end
                 if s.new == 1 then e.new = 0 end
                 if e.active == 0 and e.week == 0 and e.month == 0 and e.new == 0
-                    and e.sessions == 0 and e.seconds == 0 and next(e.events) == nil then
+                    and e.sessions == 0 and e.seconds == 0 and next(e.events) == nil
+                    and next(e.promos) == nil then
                     table.remove(st.usage, j)
                 end
                 break
@@ -694,6 +830,13 @@ local function notifySettings(values)
     if not ok then say("onSettingsChanged failed: " .. tostring(err)) end
 end
 
+local function notifyPromos(promos, links)
+    local listener = M.onPromosChanged
+    if type(listener) ~= "function" then return end
+    local ok, err = pcall(listener, copy(promos), copy(links))
+    if not ok then say("onPromosChanged failed: " .. tostring(err)) end
+end
+
 local function decodeObject(text)
     if not json or type(text) ~= "string" then return nil end
     local ok, value = pcall(json.decode, text)
@@ -711,20 +854,47 @@ local function readAnswer(answer)
             for i = 1, #st.crashes do st.crashes[i].trail = nil end
         end
     end
+    local stored = loadSettings()
+    local dirty, settingsChanged, promosChanged = false, false, false
     if type(answer.settings) == "table" then
-        local stored = loadSettings()
         local rev = tonumber(answer.settingsRev)
-        local changed = not same(answer.settings, stored.values)
-        if changed or rev ~= stored.rev then
-            SETTINGS = { rev = rev, values = answer.settings }
-            if not writeJson(SETTINGS_FILE, { rev = rev, settings = answer.settings }) then
-                log("could not write " .. SETTINGS_FILE)
-            end
+        settingsChanged = not same(answer.settings, stored.values)
+        if settingsChanged or rev ~= stored.rev then
+            stored.rev = rev
+            stored.values = answer.settings
+            dirty = true
         end
-        if changed then
-            log("new remote settings")
-            notifySettings(answer.settings)
+    end
+    -- Promos and links: each replaces the stored one when the answer has it (an answer from before
+    -- ChartScout had promos has none: they are kept). The app hears of it when promoRev changes.
+    if type(answer.promos) == "table" then
+        local promos = cleanPromos(answer.promos)
+        if not same(promos, stored.promos) then
+            stored.promos = promos
+            dirty = true
         end
+    end
+    if type(answer.links) == "table" then
+        local links = cleanLinks(answer.links)
+        if not same(links, stored.links) then
+            stored.links = links
+            dirty = true
+        end
+    end
+    local promoRev = cleanRev(answer.promoRev)
+    if promoRev and promoRev ~= stored.promoRev then
+        stored.promoRev = promoRev
+        dirty = true
+        promosChanged = true
+    end
+    if dirty then saveSettings() end
+    if settingsChanged then
+        log("new remote settings")
+        notifySettings(stored.values)
+    end
+    if promosChanged then
+        log("new promos: " .. #stored.promos)
+        notifyPromos(stored.promos, stored.links)
     end
 end
 
@@ -898,7 +1068,19 @@ local function readDevice()
     if platform == "android" and model and string.find(model, "Quest", 1, true) then
         platform = "quest"
     end
-    return platform, info("platformVersion"), model, info("appVersionString"), info("environment")
+    return platform, info("platformVersion"), model, info("appVersionString"), info("environment"),
+        info("targetAppStore")
+end
+
+-- Where the build is sold, unless the store option says otherwise: what Solar2D's targetAppStore
+-- says, else by platform. On a Quest, targetAppStore is Android's build setting, not the Meta store.
+local function defaultStore(platform, target)
+    if platform == "quest" then return "meta" end
+    local fromTarget = TARGET_STORES[string.lower(target or "")]
+    if fromTarget then return fromTarget end
+    if platform == "ios" or platform == "mac" then return "appstore" end
+    if platform == "android" then return "googleplay" end
+    return "other"
 end
 
 local function start(appId, options)
@@ -918,13 +1100,18 @@ local function start(appId, options)
     end
 
     local t = now()
-    local platform, osVersion, model, appVersion, environment = readDevice()
+    local platform, osVersion, model, appVersion, environment, target = readDevice()
     local baseUrl = DEFAULT_BASE_URL
     if type(options.baseUrl) == "string" and options.baseUrl ~= "" then
         baseUrl = string.gsub(options.baseUrl, "/+$", "")
     end
     if options.appVersion ~= nil then appVersion = tostring(options.appVersion) end
     if not appVersion or appVersion == "" then appVersion = "0" end
+    local store = defaultStore(platform, target)
+    local storeOption = type(options.store) == "string" and string.lower(options.store) or nil
+    if storeOption and STORES[storeOption] then store = storeOption end
+    if type(options.onSettingsChanged) == "function" then M.onSettingsChanged = options.onSettingsChanged end
+    if type(options.onPromosChanged) == "function" then M.onPromosChanged = options.onPromosChanged end
 
     S = {
         appId = appId,
@@ -932,6 +1119,7 @@ local function start(appId, options)
         debug = options.debug == true,
         version = cut(appVersion, 32),
         platform = platform,
+        store = store,
         os = osVersion and cut(osVersion, 32) or nil,
         model = model and cut(model, 64) or nil,
         simulator = environment == "simulator",
@@ -940,8 +1128,12 @@ local function start(appId, options)
         recent = {},
         trail = {},
     }
+    if options.store ~= nil and store ~= storeOption then
+        log('store "' .. tostring(options.store) .. '" is not one of appstore, googleplay, amazon, ' ..
+            "samsung, meta, steam, other; sending " .. store)
+    end
     S.state = loadState()
-    loadSettings()
+    loadSettings()      -- settings, promos and links: readable at once, offline too
     local st = S.state
 
     -- The last run ended in the foreground without a fatal crash on record: the app was killed
@@ -973,7 +1165,7 @@ local function start(appId, options)
     end
 
     saveState()
-    log("started: " .. S.platform .. ", app " .. S.version .. ", " .. S.baseUrl ..
+    log("started: " .. S.platform .. ", " .. S.store .. ", app " .. S.version .. ", " .. S.baseUrl ..
         (S.dev and " (dev: not counted as usage)" or ""))
     send()
     return true
@@ -1026,11 +1218,188 @@ local function setting(key)
 end
 
 ---------------------------------------------------------------------------------------------------
+-- Cross-promotion
+
+local function countPromoCall(id, field, callName)
+    if not S then
+        log(callName .. " before init is ignored")
+        return
+    end
+    local clean = cleanPromoId(id)
+    if not clean then
+        log(callName .. " needs the promo's id (1 to " .. MAX_PROMO_ID .. " characters)")
+        return
+    end
+    if countPromo(usageFor(dayOf(now())), clean, field) then saveSoon() end
+end
+
+-- A number from 0 up to (not including) 1, from the SDK's own generator (Park and Miller's): picks
+-- vary from run to run whether or not the app seeds math.random, and its sequence is left alone.
+local function nextRandom()
+    if not seed then
+        local clock = math.floor((tonumber(os.clock()) or 0) * 1000)
+        seed = (now() + clock) % 2147483646 + 1
+        for _ = 1, 5 do seed = (seed * 16807) % 2147483647 end    -- spreads seeds a second apart
+    end
+    seed = (seed * 16807) % 2147483647
+    return (seed - 1) / 2147483646
+end
+
+-- One stored promo at random by weight (weights of 0 or less never), or nil when there are none.
+local function pick(random)
+    local promos = loadSettings().promos
+    local total = 0
+    for i = 1, #promos do
+        if promos[i].weight > 0 then total = total + promos[i].weight end
+    end
+    if not (total > 0) then return nil end
+    local r = nil
+    if type(random) == "function" then r = tonumber(random()) end
+    if not r or r ~= r then r = nextRandom() end
+    local x = r * total
+    local chosen = nil
+    for i = 1, #promos do
+        local w = promos[i].weight
+        if w > 0 then
+            chosen = promos[i]
+            if x < w then break end
+            x = x - w
+        end
+    end
+    return copy(chosen)
+end
+
+-- The image scale for this screen: 4 at 3 or more pixels per content unit, 2 at 1.5 or more, else 1.
+-- display.pixelWidth is in portrait while the content size follows the orientation, so the short
+-- sides are compared.
+local function screenScale()
+    if type(display) ~= "table" then return 1 end
+    local pw, ph = tonumber(display.pixelWidth), tonumber(display.pixelHeight)
+    local cw, ch = tonumber(display.contentWidth), tonumber(display.contentHeight)
+    if not pw or not cw or cw <= 0 then return 1 end
+    local ratio = pw / cw
+    if ph and ch and ch > 0 then ratio = math.min(pw, ph) / math.min(cw, ch) end
+    if ratio >= 3 then return 4 end
+    if ratio >= 1.5 then return 2 end
+    return 1
+end
+
+-- The promo's image for the scale: that one, else the smallest larger one, else the largest smaller.
+local function imageUrl(promo, scale)
+    if type(promo) ~= "table" or type(promo.images) ~= "table" then return nil end
+    scale = tonumber(scale) or screenScale()
+    local above, aboveScale, below, belowScale = nil, nil, nil, nil
+    for k, url in pairs(promo.images) do
+        local s = tonumber(k)
+        if s and type(url) == "string" and url ~= "" then
+            if s == scale then return url end
+            if s > scale and (not aboveScale or s < aboveScale) then above, aboveScale = url, s end
+            if s < scale and (not belowScale or s > belowScale) then below, belowScale = url, s end
+        end
+    end
+    return above or below
+end
+
+-- Two 31-bit hashes of the text, as 16 hex digits (plain arithmetic: Lua 5.1 has no bit operators).
+local function hashText(s)
+    local a, b = 5381, 52711
+    for i = 1, #s do
+        local c = string.byte(s, i)
+        a = (a * 33 + c) % 2147483647
+        b = (b * 131 + c) % 2147483629
+    end
+    return string.format("%08x%08x", a, b)
+end
+
+-- An image address never changes what it holds (its "v" changes instead), so the file is named by it.
+local function imageFileName(url)
+    local path = string.match(url, "^[^?#]*")
+    local ext = string.lower(string.match(path, "%.(%w+)$") or "")
+    if not IMAGE_TYPES[ext] then ext = "png" end
+    return "chartscout_promo_" .. hashText(url) .. "." .. ext
+end
+
+local function cachePath(name)
+    local ok, path = pcall(system.pathForFile, name, system.CachesDirectory)
+    if ok and type(path) == "string" then return path end
+    return nil
+end
+
+-- Calls answer(filename, baseDir) once the image is in the Caches directory, or answer(nil).
+local function loadImage(promo, scale, answer)
+    local url = imageUrl(promo, scale)
+    if not url or not system or not system.pathForFile or not system.CachesDirectory then
+        return answer(nil)
+    end
+    local dir = system.CachesDirectory
+    local name = imageFileName(url)
+    local path = cachePath(name)
+    if not path then return answer(nil) end
+    local f = io.open(path, "rb")
+    if f then
+        f:close()
+        return answer(name, dir)
+    end
+    if downloads[name] then           -- already on its way: wait for that download
+        local list = downloads[name]
+        list[#list + 1] = answer
+        return
+    end
+    if not network or not network.download then return answer(nil) end
+
+    local part = name .. ".part"      -- renamed when complete, so a cut-short download is never used
+    downloads[name] = { answer }
+    local function finish(saved)
+        local list = downloads[name]
+        downloads[name] = nil
+        if not list then return end
+        for i = 1, #list do
+            if saved then list[i](name, dir) else list[i](nil) end
+        end
+    end
+    local function onDownload(event)
+        local ok, err = pcall(function()
+            if type(event) ~= "table" then event = {} end
+            if event.phase and event.phase ~= "ended" then return end
+            local status = 0
+            if not event.isError then status = tonumber(event.status) or 0 end
+            local partPath = cachePath(part)
+            local saved = false
+            if status >= 200 and status < 300 and partPath then
+                saved = os.rename(partPath, path) and true or false
+                if not saved then
+                    os.remove(path)            -- some systems won't rename over a file
+                    saved = os.rename(partPath, path) and true or false
+                end
+            end
+            if not saved then
+                if partPath then os.remove(partPath) end
+                log("promo image not downloaded (" .. status .. "): " .. url)
+            end
+            finish(saved)
+        end)
+        if not ok then
+            log("promo image failed: " .. tostring(err))
+            finish(false)
+        end
+    end
+    local ok, err = pcall(network.download, url, "GET", onDownload, { timeout = DOWNLOAD_TIMEOUT }, part, dir)
+    if not ok then
+        downloads[name] = nil
+        log("could not download a promo image: " .. tostring(err))
+        answer(nil)
+    end
+end
+
+---------------------------------------------------------------------------------------------------
 -- Public calls
 
 -- Starts the SDK. options: baseUrl (default "https://chartscout.com"), debug (true to log),
 -- dev (true for a development build: ChartScout answers but doesn't count its usage or crashes;
--- always on in the Simulator), appVersion (rarely needed; default system.getInfo("appVersionString")).
+-- always on in the Simulator), appVersion (rarely needed; default system.getInfo("appVersionString")),
+-- store (where this build is sold: appstore, googleplay, amazon, samsung, meta, steam or other;
+-- default from targetAppStore, else appstore on iOS and macOS, googleplay on Android, meta on Quest,
+-- other elsewhere), onSettingsChanged and onPromosChanged (the same as setting them on the module).
 -- Returns true when running.
 function M.init(appId, options)
     local ok, result = pcall(start, appId, options)
@@ -1102,6 +1471,73 @@ function M.flush()
         send()
     end)
     if not ok then log("flush failed: " .. tostring(err)) end
+end
+
+-- This app's promos for its store (a list, maybe empty), kept on the device from the last answer.
+-- Each: { id =, url =, weight =, width =, height =, images = { ["1"] =, ["2"] =, ["4"] = } }
+-- (width and height in content units at scale 1; images has the scales there are).
+function M.getPromos()
+    local ok, list = pcall(function() return copy(loadSettings().promos) end)
+    if ok and type(list) == "table" then return list end
+    return {}
+end
+
+-- One promo at random by weight, or nil when there are none. random: optional, a function giving
+-- a number from 0 up to 1 (default: the SDK's own generator; math.random is left alone).
+function M.pickPromo(random)
+    local ok, promo = pcall(pick, random)
+    if ok and type(promo) == "table" then return promo end
+    return nil
+end
+
+-- The promo's image address for a scale (1, 2 or 4; default: the screen's), or the nearest one
+-- there is: the next larger, else the largest smaller. nil when there is none.
+function M.promoImageUrl(promo, scale)
+    local ok, url = pcall(imageUrl, promo, scale)
+    if ok and type(url) == "string" then return url end
+    return nil
+end
+
+-- Downloads the promo's image (see promoImageUrl) into system.CachesDirectory once, then calls
+-- listener(filename, baseDir), at once when it is already there; listener(nil) when it can't:
+--   display.newImageRect(filename, baseDir, promo.width, promo.height)
+function M.loadPromoImage(promo, listener, scale)
+    local done = false
+    local function answer(filename, baseDir)
+        if done then return end
+        done = true
+        if type(listener) ~= "function" then return end
+        local ok, err = pcall(listener, filename, baseDir)
+        if not ok then say("loadPromoImage listener failed: " .. tostring(err)) end
+    end
+    local ok, err = pcall(loadImage, promo, scale, answer)
+    if not ok then
+        log("loadPromoImage failed: " .. tostring(err))
+        answer(nil)
+    end
+end
+
+-- Counts that a promo was put on screen: once each time it appears. id: the promo's id (or the promo).
+function M.promoShown(id)
+    local ok, err = pcall(countPromoCall, id, "shown", "promoShown")
+    if not ok then log("promoShown failed: " .. tostring(err)) end
+end
+
+-- Counts that a promo's link was opened. The SDK never opens it: in a kids app, run your parental
+-- gate first, then system.openURL(promo.url), then promoTapped(promo.id).
+function M.promoTapped(id)
+    local ok, err = pcall(countPromoCall, id, "taps", "promoTapped")
+    if not ok then log("promoTapped failed: " .. tostring(err)) end
+end
+
+-- One of the app's links for its store ("rateThisAppURL", "moreURL", "privacyPolicy"...), or nil.
+function M.getLink(name)
+    local ok, url = pcall(function()
+        if name == nil then return nil end
+        return loadSettings().links[name]
+    end)
+    if ok and type(url) == "string" then return url end
+    return nil
 end
 
 return M

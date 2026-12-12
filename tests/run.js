@@ -28,7 +28,7 @@ const GLOBALS = new Set([
   'print', 'pairs', 'ipairs', 'next', 'type', 'tostring', 'tonumber', 'pcall', 'error', 'select',
   'require', 'setmetatable', 'getmetatable', 'rawget', 'rawset',
   'string', 'table', 'math', 'os', 'io', 'debug',
-  'system', 'network', 'Runtime', 'timer',
+  'system', 'network', 'Runtime', 'timer', 'display',
 ]);
 
 function checkLua51() {
