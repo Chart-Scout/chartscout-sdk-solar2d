@@ -118,6 +118,9 @@ For ChartScout itself (add whatever your other SDKs collect):
   to the user** and **not used for tracking**.
 - **Google Play data safety**: App info and performance > Crash logs, and App activity > App
   interactions; collected, not shared, encrypted in transit, used for Analytics. No identifiers.
+- **Apple privacy manifest** (iOS builds): add Crash Data and Product Interaction to your app's
+  manifest, **not linked**, **not used for tracking**, for Analytics. ChartScout's Lua code calls
+  none of Apple's required-reason APIs.
 
 ## As a self-hosted plugin (not tested yet)
 
