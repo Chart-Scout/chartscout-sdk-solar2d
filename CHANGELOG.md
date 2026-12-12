@@ -2,6 +2,9 @@
 
 ## 1.1.0 - 2026-12-12
 
+- Development runs (the Simulator, `dev = true`) keep their own files (`chartscout_dev_state.json`,
+  `chartscout_dev_settings.json`), so a test build on a device never uses up the real app's "new install"
+  or "active today", nor leaves counts for its next real run to send. Real runs keep the same files.
 - Cross-promotion: `getPromos`, `pickPromo`, `promoImageUrl`, `loadPromoImage`, `promoShown`,
   `promoTapped`, `getLink` and `onPromosChanged`. Promos and links come with ChartScout's answer
   and are kept on the device next to the settings. Shown and tapped counts go in the usage entries.

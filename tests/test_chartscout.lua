@@ -94,6 +94,26 @@ test("dev: sent from the Simulator and with the dev option, not otherwise", func
     eq(env.requests[1].data.dev, true, "the Simulator is always dev")
 end)
 
+test("development runs keep their own files, apart from the real app's", function()
+    -- A real run: the device's install and today's flags are the real app's.
+    env.launch()
+    env.ok(env.requests[1], { settings = { max_hints = 4 } })
+    local real = env.files[env.STATE]
+    check(real ~= nil, "the real run saved its state")
+
+    -- A development build on the same device never reads or writes the real files.
+    env.launch({ dev = true })
+    eq(env.requests[1].data.usage[1].new, 1, "a dev run starts as its own install")
+    env.ok(env.requests[1], { settings = { max_hints = 9 } })
+    check(env.files["/docs/chartscout_dev_state.json"] ~= nil, "dev state in its own file")
+    check(env.files["/docs/chartscout_dev_settings.json"] ~= nil, "dev settings in their own file")
+    eq(env.files[env.STATE], real, "the real state is untouched")
+
+    -- The next real run still has its own settings, not the dev run's.
+    local cs = env.launch()
+    eq(cs.getNumber("max_hints", 0), 4, "real settings")
+end)
+
 test("baseUrl option, with or without a trailing slash", function()
     env.launch({ baseUrl = "http://localhost:8787/" })
     eq(env.last().url, "http://localhost:8787/sdk/v1/send", "url")
@@ -550,7 +570,7 @@ test("404 keeps the data and waits for the next start", function()
     local cs = env.launch()
     env.respond(env.requests[1], 404, { error = "unknown app" })
     eq(env.state().usage[1].sessions, 1, "kept")
-    eq(env.printedMatching("doesn't know the app ID"), 1, "logged")
+    eq(env.printedMatching("No app in ChartScout has the ChartScout ID"), 1, "logged")
     cs.flush()
     env.luaError("boom", "main.lua:1")
     eq(#env.requests, 1, "no more sends this run")
@@ -1187,11 +1207,11 @@ test("calls before init do nothing and don't fail", function()
     eq(#env.requests, 0, "requests")
 end)
 
-test("a bad app ID turns the SDK off with a message", function()
+test("a bad ChartScout ID turns the SDK off with a message", function()
     local cs = env.launch(nil, "csa_TOO_SHORT")
     eq(env.started, false, "init result")
     eq(#env.requests, 0, "requests")
-    eq(env.printedMatching("app ID"), 1, "message")
+    eq(env.printedMatching("ChartScout ID"), 1, "message")
     cs.track("x")
     cs.flush()
     eq(#env.requests, 0, "still nothing")

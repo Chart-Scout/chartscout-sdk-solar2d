@@ -5,7 +5,7 @@ Usage counts, crash reports, remote settings and cross-promotion for your app, w
 no device ID, no advertising ID, no user ID, and no IP address kept.
 
     local chartscout = require("chartscout")
-    chartscout.init("csa_k3v9q2m8x4w7r1t6p5z0")   -- your app ID from ChartScout
+    chartscout.init("csa_k3v9q2m8x4w7r1t6p5z0")   -- your ChartScout ID from ChartScout
 
 See README.md for the rest. Follows the ChartScout SDK protocol, version 1.
 Lua 5.1. Every public call catches its own errors, so the SDK never breaks the app.
@@ -31,6 +31,10 @@ if not hasJson then json = nil end
 local SDK_NAME = "solar2d/" .. M.VERSION
 local STATE_FILE = "chartscout_state.json"
 local SETTINGS_FILE = "chartscout_settings.json"
+-- The Simulator and development builds keep their own files, so a test run on a device never uses up the
+-- real app's "new install" or "active today", nor leaves counts for its next real run to send.
+local DEV_STATE_FILE = "chartscout_dev_state.json"
+local DEV_SETTINGS_FILE = "chartscout_dev_settings.json"
 local DEFAULT_BASE_URL = "https://chartscout.com"
 local SEND_PATH = "/sdk/v1/send"
 
@@ -434,9 +438,12 @@ local function writeJson(name, value)
 end
 
 -- The settings file holds the remote settings and, next to them, the promos and links.
+local function stateFile() return S and S.dev and DEV_STATE_FILE or STATE_FILE end
+local function settingsFile() return S and S.dev and DEV_SETTINGS_FILE or SETTINGS_FILE end
+
 local function loadSettings()
     if SETTINGS then return SETTINGS end
-    local stored = readJson(SETTINGS_FILE)
+    local stored = readJson(settingsFile())
     SETTINGS = { values = {}, promos = {}, links = {} }
     if type(stored) == "table" then
         if type(stored.settings) == "table" then
@@ -452,10 +459,10 @@ end
 
 local function saveSettings()
     local s = SETTINGS
-    local ok = writeJson(SETTINGS_FILE, {
+    local ok = writeJson(settingsFile(), {
         rev = s.rev, settings = s.values, promoRev = s.promoRev, promos = s.promos, links = s.links,
     })
-    if not ok then log("could not write " .. SETTINGS_FILE) end
+    if not ok then log("could not write " .. settingsFile()) end
 end
 
 local function num(v, fallback)
@@ -465,7 +472,7 @@ local function num(v, fallback)
 end
 
 local function loadState()
-    local st = readJson(STATE_FILE)
+    local st = readJson(stateFile())
     if type(st) ~= "table" then st = {} end
     local clean = {
         v = 1,
@@ -536,7 +543,7 @@ local function saveState()
         st.fg.at = now()     -- the last time the app was known to be running
         if st.kidsSafe == false then st.fg.trail = copy(S.trail) else st.fg.trail = nil end
     end
-    if not writeJson(STATE_FILE, st) then log("could not write " .. STATE_FILE) end
+    if not writeJson(stateFile(), st) then log("could not write " .. stateFile()) end
 end
 
 -- Tracked events are written within a few seconds instead of on every call.
@@ -939,7 +946,7 @@ local function onAnswer(req, event)
         S.lastSent = t
         saveState()
     elseif status == 404 then
-        warnOnce("404", "ChartScout doesn't know the app ID " .. S.appId ..
+        warnOnce("404", "No app in ChartScout has the ChartScout ID " .. S.appId ..
             ". Check it on the Usage & crashes page. Nothing is lost; it tries again on the next start.")
         S.blocked = true
     elseif status == 413 then
@@ -1090,7 +1097,7 @@ local function start(appId, options)
     end
     if type(options) ~= "table" then options = {} end
     if type(appId) ~= "string" or #appId ~= 24 or not string.find(appId, "^csa_[a-z0-9]+$") then
-        say("init needs the app ID from the Usage & crashes page: csa_ and 20 lowercase letters " ..
+        say("init needs the ChartScout ID from the Usage & crashes page: csa_ and 20 lowercase letters " ..
             "and digits. ChartScout is off.")
         return false
     end
@@ -1133,6 +1140,7 @@ local function start(appId, options)
             "samsung, meta, steam, other; sending " .. store)
     end
     S.state = loadState()
+    if S.dev then SETTINGS = nil end   -- anything read before init came from the real app's file
     loadSettings()      -- settings, promos and links: readable at once, offline too
     local st = S.state
 

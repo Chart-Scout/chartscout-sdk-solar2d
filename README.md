@@ -8,7 +8,7 @@ One Lua file, Lua 5.1, no plugins or native code needed.
 
 ## Install
 
-1. In ChartScout, open your app's **Usage & crashes** page, **Set up** tab, and copy the app ID
+1. In ChartScout, open your app's **Usage & crashes** page, **Set up** tab, and copy the ChartScout ID
    (`csa_` and 20 letters and digits).
 2. Copy `chartscout.lua` into your project, next to `main.lua`.
 3. At the top of `main.lua`:
@@ -30,7 +30,7 @@ chartscout.init("csa_k3v9q2m8x4w7r1t6p5z0", {
 })
 ```
 
-`init` returns `true` when the SDK is running. With a malformed app ID it prints why and stays off.
+`init` returns `true` when the SDK is running. With a malformed ChartScout ID it prints why and stays off.
 
 ## Count your own events
 
@@ -204,7 +204,8 @@ self-hosted plugin guide but has not been tried in a Solar2D build.
 - Runs in the Solar2D Simulator, and builds started with `dev = true`, are sent marked as
   development. ChartScout still answers (remote settings, kids-safe) and shows that the app was
   heard from, so you can check your setup, but it keeps none of their usage or crashes. Leave `dev`
-  off in store builds. Relaunching in the Simulator is not reported as an `AppExit`.
+  off in store builds. Relaunching in the Simulator is not reported as an `AppExit`. Development
+  runs keep their own files, so a test build on a device never uses up the real app's counts.
 - When the app version is empty (as it can be in the Simulator) it is sent as `0` unless you pass
   `appVersion`.
 - Every call catches its own errors; the SDK never stops your app.
