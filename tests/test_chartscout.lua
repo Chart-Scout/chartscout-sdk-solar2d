@@ -73,6 +73,27 @@ test("first start sends one request in the protocol's shape", function()
         '"active":1,"week":1,"month":1,"new":1,"age":0,"sessions":1,"seconds":0}]}', "body")
 end)
 
+test("dev: sent from the Simulator and with the dev option, not otherwise", function()
+    env.launch()
+    eq(env.requests[1].data.dev, nil, "a device build")
+    check(not string.find(env.requests[1].body, '"dev"', 1, true), "no dev key")
+    env.launch({ dev = true })
+    eq(env.requests[1].data.dev, true, "the dev option")
+    check(string.find(env.requests[1].body, '^{"appId":"csa_k3v9q2m8x4w7r1t6p5z0","sdk":"solar2d/1.0.0","dev":true,'),
+        "top-level field: " .. env.requests[1].body)
+
+    env.reset()
+    env.info.environment = "simulator"
+    local cs = env.launch()
+    eq(env.requests[1].data.dev, true, "the Simulator")
+    env.ok(env.requests[1], { settings = { max_hints = 4 } })
+    eq(cs.getNumber("max_hints", 0), 4, "settings still arrive")
+    env.luaError("boom", "main.lua:1")
+    eq(env.last().data.dev, true, "on every request")
+    env.launch({ dev = false })
+    eq(env.requests[1].data.dev, true, "the Simulator is always dev")
+end)
+
 test("baseUrl option, with or without a trailing slash", function()
     env.launch({ baseUrl = "http://localhost:8787/" })
     eq(env.last().url, "http://localhost:8787/sdk/v1/send", "url")

@@ -22,6 +22,7 @@ That's all for usage counts and crash reports. Options, all optional:
 ```lua
 chartscout.init("csa_k3v9q2m8x4w7r1t6p5z0", {
     debug = true,                  -- log what the SDK does to the console
+    dev = true,                    -- a development build: not counted as usage (see Notes)
     baseUrl = "https://chartscout.com",
     appVersion = "1.4.2",          -- rarely needed; default system.getInfo("appVersionString")
 })
@@ -147,9 +148,12 @@ self-hosted plugin guide but has not been tried in a Solar2D build.
 
 ## Notes
 
-- Runs in the Solar2D Simulator are sent too (as the simulated device's platform), so you can check
-  your setup. When the app version is empty (as it can be in the Simulator) it is sent as `0`
-  unless you pass `appVersion`. Relaunching in the Simulator is not reported as an `AppExit`.
+- Runs in the Solar2D Simulator, and builds started with `dev = true`, are sent marked as
+  development. ChartScout still answers (remote settings, kids-safe) and shows that the app was
+  heard from, so you can check your setup, but it keeps none of their usage or crashes. Leave `dev`
+  off in store builds. Relaunching in the Simulator is not reported as an `AppExit`.
+- When the app version is empty (as it can be in the Simulator) it is sent as `0` unless you pass
+  `appVersion`.
 - Every call catches its own errors; the SDK never stops your app.
 
 ## Tests

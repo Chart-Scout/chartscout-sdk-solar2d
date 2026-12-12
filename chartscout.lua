@@ -258,10 +258,12 @@ local function encodeCrash(c, withTrail)
 end
 
 local function encodeHead(kidsSafe)
-    local p = {
-        '{"appId":', jstr(S.appId), ',"sdk":', jstr(SDK_NAME),
-        ',"app":{"version":', jstr(S.version), '},"device":{"platform":', jstr(S.platform),
-    }
+    local p = { '{"appId":', jstr(S.appId), ',"sdk":', jstr(SDK_NAME) }
+    if S.dev then p[#p + 1] = ',"dev":true' end    -- Simulator or development build: not counted
+    p[#p + 1] = ',"app":{"version":'
+    p[#p + 1] = jstr(S.version)
+    p[#p + 1] = '},"device":{"platform":'
+    p[#p + 1] = jstr(S.platform)
     if S.os then
         p[#p + 1] = ',"os":'
         p[#p + 1] = jstr(S.os)
@@ -933,6 +935,7 @@ local function start(appId, options)
         os = osVersion and cut(osVersion, 32) or nil,
         model = model and cut(model, 64) or nil,
         simulator = environment == "simulator",
+        dev = environment == "simulator" or options.dev == true,
         warned = {},
         recent = {},
         trail = {},
@@ -970,7 +973,8 @@ local function start(appId, options)
     end
 
     saveState()
-    log("started: " .. S.platform .. ", app " .. S.version .. ", " .. S.baseUrl)
+    log("started: " .. S.platform .. ", app " .. S.version .. ", " .. S.baseUrl ..
+        (S.dev and " (dev: not counted as usage)" or ""))
     send()
     return true
 end
@@ -1025,7 +1029,9 @@ end
 -- Public calls
 
 -- Starts the SDK. options: baseUrl (default "https://chartscout.com"), debug (true to log),
--- appVersion (rarely needed; default system.getInfo("appVersionString")). Returns true when running.
+-- dev (true for a development build: ChartScout answers but doesn't count its usage or crashes;
+-- always on in the Simulator), appVersion (rarely needed; default system.getInfo("appVersionString")).
+-- Returns true when running.
 function M.init(appId, options)
     local ok, result = pcall(start, appId, options)
     if not ok then

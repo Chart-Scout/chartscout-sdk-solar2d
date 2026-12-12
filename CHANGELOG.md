@@ -9,3 +9,5 @@ First release, following the ChartScout SDK protocol, version 1.
 - Crash reports: unhandled Lua errors, errors the app reports, and apps that ended in the foreground.
 - Remote settings, stored on the device, with a callback when they change.
 - No identifiers; kids-safe apps send no device model and no event trail.
+- Requests from the Solar2D Simulator, or with the `dev` option, are marked `dev` so ChartScout
+  doesn't count them as usage or crashes.
