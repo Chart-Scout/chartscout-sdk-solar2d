@@ -1,8 +1,9 @@
 --[[
-ChartScout SDK for Solar2D (formerly Corona SDK), version 1.1.0
+ChartScout SDK for Solar2D (formerly Corona SDK), version 1.2.0
 
-Usage counts, crash reports, remote settings and cross-promotion for your app, with no identifiers:
-no device ID, no advertising ID, no user ID, and no IP address kept.
+Usage counts, sessions, crash reports, remote settings and cross-promotion for your app, with nothing
+that identifies a device or a person: no device ID, no advertising ID, no user ID, and no IP address
+kept. Each session has a random ID that is thrown away with it.
 
     local chartscout = require("chartscout")
     chartscout.init("csa_k3v9q2m8x4w7r1t6p5z0")   -- your ChartScout ID from ChartScout
@@ -15,7 +16,7 @@ MIT License. Copyright (c) 2026 Eggroll Games, LLC.
 
 local M = {}
 
-M.VERSION = "1.1.0"
+M.VERSION = "1.2.0"
 
 -- Set to a function to hear when new remote settings arrive and differ from the stored ones:
 --   chartscout.onSettingsChanged = function(settings) ... end
@@ -53,6 +54,8 @@ local MAX_CRASHES = 20
 local MAX_CRASHES_PER_REQUEST = 10
 local MAX_EVENT_NAMES = 50
 local MAX_TRAIL = 20
+local MAX_SESSIONS = 20        -- sessions waiting (the oldest go), and per request
+local MAX_SESSION_EVENTS = 500 -- events listed per session; later ones only add to its total
 local MAX_PROMO_IDS = 20       -- promo ids counted per usage entry; past that, extra ids are dropped
 local MAX_PROMO_ID = 100       -- characters in a promo id
 local MAX_BODY = 64000         -- bytes of JSON per request (the limit is 64 KB)
@@ -95,6 +98,7 @@ local S = nil           -- the running SDK, set by init
 local SETTINGS = nil    -- { rev, values, promoRev, promos, links }: the settings file, loaded on first use
 local hooked = false    -- Runtime listeners added
 local downloads = {}    -- promo image file name -> listeners waiting for its download
+local idsMade = 0       -- session IDs made without the system's random bytes
 local seed = nil        -- pickPromo's own random generator (math.random's sequence is the app's)
 
 ---------------------------------------------------------------------------------------------------
@@ -219,6 +223,66 @@ local function cleanStack(text)
     return s
 end
 
+-- Two 31-bit hashes of the text (plain arithmetic: Lua 5.1 has no bit operators).
+local function hashPair(s)
+    local a, b = 5381, 52711
+    for i = 1, #s do
+        local c = string.byte(s, i)
+        a = (a * 33 + c) % 2147483647
+        b = (b * 131 + c) % 2147483629
+    end
+    return a, b
+end
+
+---------------------------------------------------------------------------------------------------
+-- Session IDs
+
+local ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
+local ID_LENGTH = 16
+
+local function idChar(n)    -- n from 0 to 35
+    return string.sub(ID_CHARS, n + 1, n + 1)
+end
+
+-- The system's own random bytes: Android, iOS, macOS and Linux have them, Windows doesn't.
+local function systemRandom()
+    local f = io.open("/dev/urandom", "rb")
+    if not f then return nil end
+    local bytes = f:read(64)
+    f:close()
+    return bytes
+end
+
+-- 16 random characters, made afresh for each session: nothing is carried over from the last ID, so
+-- two can't be tied together. math.random is no use here: unless the app seeds it, Lua 5.1 gives the
+-- same numbers on every start, and seeding it would change the app's own sequence.
+local function newSessionId()
+    local id = {}
+    local ok, bytes = pcall(systemRandom)
+    if ok and type(bytes) == "string" then
+        for i = 1, #bytes do
+            local b = string.byte(bytes, i)
+            if b < 252 then id[#id + 1] = idChar(b % 36) end    -- 252 = 7 * 36: every character as likely
+            if #id == ID_LENGTH then return table.concat(id) end
+        end
+    end
+    -- Without them: the clock, the processor time used and where a new table landed in memory (which
+    -- differs from run to run) start L'Ecuyer's combined generator.
+    idsMade = idsMade + 1
+    local a, b = hashPair(table.concat({
+        tostring({}), string.format("%.6f", tonumber(os.clock()) or 0), string.format("%.0f", now()),
+        tostring(idsMade), tostring({}),
+    }, " "))
+    a, b = a % 2147483562 + 1, b % 2147483398 + 1
+    id = {}
+    for i = -4, ID_LENGTH do
+        a = (a * 40014) % 2147483563
+        b = (b * 40692) % 2147483399
+        if i > 0 then id[i] = idChar(math.floor((a - b) % 2147483562 / 2147483562 * 36)) end
+    end
+    return table.concat(id)
+end
+
 ---------------------------------------------------------------------------------------------------
 -- Promos and links as the answer and the settings file hold them (anything malformed is left out)
 
@@ -335,13 +399,33 @@ local function encodeUsage(u)
     return table.concat(p)
 end
 
-local function encodeCrash(c, withTrail)
-    local p = {
-        '{"at":', jstr(c.at), ',"version":', jstr(c.version), ',"kind":', jstr(c.kind),
+-- A session's entry, with the first events of those waiting (text: see "Sessions" below).
+local function encodeSession(s, seconds, text)
+    local events = string.gsub(text, "([^,;]+),(%d+);", '["%1",%2],')
+    local p = { '{"id":', jstr(s.id), ',"start":', jstr(isoTime(s.at)), ',"version":', jstr(s.version) }
+    if s.os then
+        p[#p + 1] = ',"os":'
+        p[#p + 1] = jstr(s.os)
+    end
+    p[#p + 1] = ',"seconds":' .. jnum(seconds) .. ',"total":' .. jnum(s.total) .. ',"from":' .. jnum(s.from)
+    p[#p + 1] = ',"events":[' .. string.sub(events, 1, -2) .. "]}"
+    return table.concat(p)
+end
+
+-- full: not kids-safe, so with the session and the trail.
+local function encodeCrash(c, full)
+    local p = { '{"at":', jstr(c.at) }
+    if full and type(c.session) == "string" then
+        p[#p + 1] = ',"session":'
+        p[#p + 1] = jstr(c.session)
+    end
+    local rest = {
+        ',"version":', jstr(c.version), ',"kind":', jstr(c.kind),
         ',"fatal":', c.fatal and "true" or "false", ',"type":', jstr(c.type),
         ',"message":', jstr(c.message), ',"stack":', jstr(c.stack),
     }
-    if withTrail and type(c.trail) == "table" and #c.trail > 0 then
+    p[#p + 1] = table.concat(rest)
+    if full and type(c.trail) == "table" and #c.trail > 0 then
         local t = {}
         for i = 1, #c.trail do t[i] = jstr(c.trail[i]) end
         p[#p + 1] = ',"trail":[' .. table.concat(t, ",") .. "]"
@@ -357,6 +441,8 @@ local function encodeHead(kidsSafe)
     p[#p + 1] = jstr(S.version)
     p[#p + 1] = '},"device":{"platform":'
     p[#p + 1] = jstr(S.platform)
+    p[#p + 1] = ',"type":'
+    p[#p + 1] = jstr(S.deviceType)
     if S.os then
         p[#p + 1] = ',"os":'
         p[#p + 1] = jstr(S.os)
@@ -370,12 +456,15 @@ local function encodeHead(kidsSafe)
     return table.concat(p)
 end
 
-local function assemble(head, usageText, nU, crashText, nC)
+local function assemble(head, usageText, nU, crashText, nC, sessionText)
     local p = { head }
     if nU > 0 then
         local items = {}
         for i = 1, nU do items[i] = usageText[i] end
         p[#p + 1] = ',"usage":[' .. table.concat(items, ",") .. "]"
+    end
+    if sessionText and #sessionText > 0 then
+        p[#p + 1] = ',"sessions":[' .. table.concat(sessionText, ",") .. "]"
     end
     if nC > 0 then
         local items = {}
@@ -483,6 +572,7 @@ local function loadState()
         newDone = st.newDone == true,
         nextId = num(st.nextId, 0),
         usage = {},
+        sessions = {},
         crashes = {},
     }
     if st.kidsSafe == false then clean.kidsSafe = false elseif st.kidsSafe == true then clean.kidsSafe = true end
@@ -491,6 +581,7 @@ local function loadState()
             version = cut(st.fg.version, 32),
             at = num(st.fg.at, nil),
             fatal = st.fg.fatal == true,
+            session = type(st.fg.session) == "string" and st.fg.session or nil,
             trail = type(st.fg.trail) == "table" and st.fg.trail or nil,
         }
     end
@@ -519,6 +610,22 @@ local function loadState()
             end
         end
     end
+    if type(st.sessions) == "table" then      -- none in a state saved before SDK 1.2.0
+        for _, s in ipairs(st.sessions) do
+            if type(s) == "table" and type(s.id) == "string" and num(s.at, nil) then
+                local events = type(s.events) == "string" and s.events or ""
+                local rest, n = string.gsub(events, "[A-Za-z0-9_%.:%-]+,%d+;", "")
+                if rest ~= "" then events, n = "", 0 end
+                clean.sessions[#clean.sessions + 1] = {
+                    id = s.id, at = num(s.at, nil), version = cut(s.version, 32),
+                    os = type(s.os) == "string" and s.os or nil,
+                    seconds = math.max(num(s.seconds, 0), num(s.seen, 0)),
+                    total = num(s.total, 0), from = num(s.from, 0), events = events, waiting = n,
+                    sentSeconds = num(s.sentSeconds, nil), sentTotal = num(s.sentTotal, nil),
+                }
+            end
+        end
+    end
     if type(st.crashes) == "table" then
         for _, c in ipairs(st.crashes) do
             if type(c) == "table" and type(c.at) == "string" and type(c.kind) == "string" then
@@ -526,11 +633,19 @@ local function loadState()
                     id = num(c.id, 0), at = c.at, version = cut(c.version, 32), kind = c.kind,
                     fatal = c.fatal == true, type = cut(c.type, 120), message = cut(c.message, 500),
                     stack = cut(c.stack, 8000), trail = type(c.trail) == "table" and c.trail or nil,
+                    session = type(c.session) == "string" and c.session or nil,
                 }
             end
         end
     end
     return clean
+end
+
+-- A session's foreground seconds at time t: never less than what was sent already.
+local function sessionSeconds(s, t)
+    local seconds = s.seconds
+    if s == S.session and S.fgStart and t > S.fgStart then seconds = seconds + (t - S.fgStart) end
+    return math.min(DAY, math.max(seconds, s.sentSeconds or 0))
 end
 
 local function saveState()
@@ -543,6 +658,8 @@ local function saveState()
         st.fg.at = now()     -- the last time the app was known to be running
         if st.kidsSafe == false then st.fg.trail = copy(S.trail) else st.fg.trail = nil end
     end
+    -- Seconds up to now, for a run that never gets to add its own.
+    if S.session then S.session.seen = sessionSeconds(S.session, now()) end
     if not writeJson(stateFile(), st) then log("could not write " .. stateFile()) end
 end
 
@@ -640,11 +757,12 @@ local function countSession(t)
     e.sessions = e.sessions + 1
 end
 
--- Adds the foreground time since S.fgStart, split by UTC day.
+-- Adds the foreground time since S.fgStart to the session and, split by UTC day, to the usage.
 local function addForeground(t)
     local from = S.fgStart
     S.fgStart = nil
     if not from or t <= from then return end
+    if S.session then S.session.seconds = math.min(DAY, S.session.seconds + (t - from)) end
     local first, last = dayOf(from), dayOf(t)
     if last - first >= MAX_USAGE_DAYS then
         first = last - MAX_USAGE_DAYS + 1
@@ -692,6 +810,63 @@ local function countPromo(e, id, field)
 end
 
 ---------------------------------------------------------------------------------------------------
+-- Sessions: what happened in each one, sent in pieces. S.state.sessions holds those waiting, oldest
+-- first; the last is the running one (S.session). In each:
+--   from                    how many of its events ChartScout has (those are no longer kept here)
+--   events, waiting         the events it doesn't have, as "name,seconds;name,seconds;", and how many.
+--                           Text, because the whole state is written at every save: names never hold
+--                           "," or ";", and one text is far quicker to encode than 500 small tables
+--   total, seconds          so far; sentTotal and sentSeconds are what ChartScout has of them
+
+local function hasNews(s, seconds)
+    return s.waiting > 0 or not s.sentTotal or s.total > s.sentTotal or seconds > (s.sentSeconds or 0)
+end
+
+-- Forgets the sessions that are over and have nothing left to send.
+local function dropFinished()
+    local sessions = S.state.sessions
+    for i = #sessions, 1, -1 do
+        local s = sessions[i]
+        if s ~= S.session and not hasNews(s, s.seconds) then table.remove(sessions, i) end
+    end
+end
+
+local function startSession(t)
+    local s = {
+        id = newSessionId(), at = t, version = S.version, os = S.os,
+        seconds = 0, total = 0, from = 0, events = "", waiting = 0,
+    }
+    S.session = s
+    dropFinished()
+    local sessions = S.state.sessions
+    sessions[#sessions + 1] = s
+    while #sessions > MAX_SESSIONS do table.remove(sessions, 1) end
+end
+
+-- Lists an event in the running session. The first 500 are listed; later ones only add to the total.
+local function listEvent(name, t)
+    local s = S.session
+    s.total = s.total + 1
+    if s.from + s.waiting >= MAX_SESSION_EVENTS then return end
+    s.events = s.events .. name .. "," .. jnum(t - s.at) .. ";"
+    s.waiting = s.waiting + 1
+end
+
+-- The waiting events of s that fit: at most max of them and at most room bytes as JSON.
+-- Returns their part of s.events and how many they are.
+local function firstEvents(s, max, room)
+    local n, last = 0, 0
+    while n < max and n < s.waiting do
+        local stop = string.find(s.events, ";", last + 1, true)
+        if not stop then break end
+        room = room - (stop - last + 4)         -- name,12;  becomes  ["name",12],
+        if room < 0 then break end
+        n, last = n + 1, stop
+    end
+    return string.sub(s.events, 1, last), n
+end
+
+---------------------------------------------------------------------------------------------------
 -- Crashes
 
 local function newCrash(t, kind, fatal, typeName, message, stack)
@@ -699,7 +874,10 @@ local function newCrash(t, kind, fatal, typeName, message, stack)
         at = isoTime(t), version = S.version, kind = kind, fatal = fatal == true,
         type = cut(typeName or "LuaError", 120), message = cut(message, 500), stack = cut(stack, 8000),
     }
-    if S.state.kidsSafe == false and #S.trail > 0 then c.trail = copy(S.trail) end
+    if S.state.kidsSafe == false then
+        if #S.trail > 0 then c.trail = copy(S.trail) end
+        c.session = S.session and S.session.id
+    end
     return c
 end
 
@@ -747,11 +925,38 @@ local function snapshot(u)
     }
 end
 
--- The request body (oldest first, within every limit) and what it carries.
-local function prepare()
+-- The sessions with something new, oldest first: at most maxItems items and room bytes. Returns their
+-- JSON, what they carry, the items used and whether some are left for the next request.
+local function prepareSessions(t, maxItems, room)
+    local texts, carried, items = {}, {}, 0
+    local sessions = S.state.sessions
+    room = room - #',"sessions":[]'
+    for i = 1, #sessions do
+        local s = sessions[i]
+        local seconds = sessionSeconds(s, t)
+        if hasNews(s, seconds) then
+            if #texts >= MAX_SESSIONS or items >= maxItems then return texts, carried, items, true end
+            local space = room - #encodeSession(s, seconds, "") - 1
+            local events, n = firstEvents(s, maxItems - items, space)
+            -- no room for the entry, or for even one of its events: in the next request
+            if space < 0 or (n == 0 and s.waiting > 0) then return texts, carried, items, true end
+            local text = encodeSession(s, seconds, events)
+            room = room - #text - 1
+            items = items + math.max(1, n)      -- each event counts, so that "half as many" halves them too
+            texts[#texts + 1] = text
+            carried[#carried + 1] = { id = s.id, events = n, total = s.total, seconds = seconds }
+            if n < s.waiting then return texts, carried, items, true end
+        end
+    end
+    return texts, carried, items, false
+end
+
+-- The request body (oldest first, within every limit) and what it carries: crashes, then usage, then
+-- the sessions in the room that is left.
+local function prepare(t)
     local st = S.state
     local kidsSafe = st.kidsSafe ~= false
-    local maxItems = S.maxItems or (MAX_CRASHES_PER_REQUEST + MAX_USAGE_PER_REQUEST)
+    local maxItems = S.maxItems or math.huge
 
     local crashes = {}
     for i = 1, #st.crashes do
@@ -777,15 +982,21 @@ local function prepare()
         if nU >= nC then nU = math.floor(nU / 2) else nC = math.floor(nC / 2) end
         body = assemble(head, usageText, nU, crashText, nC)
     end
+    local sessionText, sessions, items, more = prepareSessions(t, maxItems - nU - nC, MAX_BODY - #body)
+    if #sessions > 0 then body = assemble(head, usageText, nU, crashText, nC, sessionText) end
 
-    local req = { usage = {}, crashIds = {}, items = nU + nC, leftover = nU < #st.usage or nC < #st.crashes }
+    local req = {
+        usage = {}, sessions = sessions, crashIds = {}, items = nU + nC + items,
+        leftover = nU < #st.usage or nC < #st.crashes or more,
+    }
     for i = 1, nU do req.usage[i] = usage[i] end
     for i = 1, nC do req.crashIds[i] = crashes[i].id end
     return body, req
 end
 
 -- Removes what a request carried: crashes by ID, usage by taking away the counts that were sent
--- (counts added while the request was on its way stay).
+-- (counts added while the request was on its way stay), and from sessions the events that were sent
+-- (those tracked since stay, and the next piece starts after the sent ones).
 local function removeSent(req)
     local st = S.state
     for i = 1, #req.usage do
@@ -823,6 +1034,23 @@ local function removeSent(req)
             end
         end
     end
+    for i = 1, #req.sessions do
+        local c = req.sessions[i]
+        for j = 1, #st.sessions do
+            local s = st.sessions[j]
+            if s.id == c.id then
+                local last = 0
+                for _ = 1, c.events do last = string.find(s.events, ";", last + 1, true) end
+                s.events = string.sub(s.events, last + 1)
+                s.waiting = s.waiting - c.events
+                s.from = s.from + c.events
+                s.sentTotal = c.total
+                s.sentSeconds = c.seconds
+                break
+            end
+        end
+    end
+    dropFinished()
     local sent = {}
     for i = 1, #req.crashIds do sent[req.crashIds[i]] = true end
     for j = #st.crashes, 1, -1 do
@@ -858,7 +1086,10 @@ local function readAnswer(answer)
         st.kidsSafe = answer.kidsSafe
         if answer.kidsSafe then
             S.trail = {}
-            for i = 1, #st.crashes do st.crashes[i].trail = nil end
+            for i = 1, #st.crashes do
+                st.crashes[i].trail = nil
+                st.crashes[i].session = nil
+            end
         end
     end
     local stored = loadSettings()
@@ -979,11 +1210,12 @@ send = function()
     end
     if not network or not network.request then return end
 
-    local body, req = prepare()
+    local body, req = prepare(t)
     req.at = t
     S.inflight = req
     S.again = false
-    log("sending " .. #req.usage .. " usage, " .. #req.crashIds .. " crashes, " .. #body .. " bytes")
+    log("sending " .. #req.usage .. " usage, " .. #req.sessions .. " sessions, " .. #req.crashIds ..
+        " crashes, " .. #body .. " bytes")
     local function listener(event)
         local ok, err = pcall(onAnswer, req, event)
         if not ok then log("answer failed: " .. tostring(err)) end
@@ -1001,7 +1233,11 @@ send = function()
 end
 
 local function somethingWaiting()
-    return #S.state.usage > 0 or #S.state.crashes > 0
+    if #S.state.usage > 0 or #S.state.crashes > 0 then return true end
+    for _, s in ipairs(S.state.sessions) do
+        if hasNews(s, s.seconds) then return true end
+    end
+    return false
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -1021,11 +1257,16 @@ end
 
 local function toForeground(t)
     if S.fgStart then return end
-    S.fgStart = t
-    S.state.fg = { version = S.version, at = t }
-    if S.bgAt and t - S.bgAt >= SESSION_GAP then countSession(t) end
+    local again = S.bgAt and t - S.bgAt >= SESSION_GAP     -- long enough away for a new session
     S.bgAt = nil
+    if again then
+        countSession(t)
+        startSession(t)
+    end
+    S.fgStart = t
+    S.state.fg = { version = S.version, at = t, session = S.session.id }
     saveState()
+    if again then send() end
 end
 
 local function onSystem(event)
@@ -1055,6 +1296,47 @@ local function onUnhandledError(event)
     return false    -- leave the app's own error handling as it was
 end
 
+-- An Android phone or tablet, by the shorter side of the app's window: a tablet from 600 dp (Android's
+-- own line) or 3.5 inches (a 7 inch screen). inches and xDpi, yDpi give its pixels; dpi is the density
+-- Android scales by (160 is 1 dp a pixel).
+local function androidSize(info)
+    local w, h = tonumber(info("androidDisplayWidthInInches")), tonumber(info("androidDisplayHeightInInches"))
+    if not w or not h or w <= 0 or h <= 0 then return nil end
+    if math.min(w, h) >= 3.5 then return "tablet" end
+    local xDpi, yDpi = tonumber(info("androidDisplayXDpi")), tonumber(info("androidDisplayYDpi"))
+    local dpi = tonumber(info("androidDisplayApproximateDpi"))
+    if xDpi and yDpi and dpi and dpi > 0 and math.min(w * xDpi, h * yDpi) * 160 / dpi >= 600 then
+        return "tablet"
+    end
+    return "phone"
+end
+
+-- The protocol's kind of device: phone, tablet, headset, tv, computer or other.
+local function typeOf(raw, platform, model, info)
+    model = model or ""
+    if platform == "quest" then return "headset" end
+    if platform == "windows" or platform == "mac" or platform == "linux" then return "computer" end
+    if raw == "tvos" or string.find(model, "^Apple ?TV") then return "tv" end
+    if platform == "ios" then
+        if string.find(model, "^iPad") then return "tablet" end
+        if string.find(model, "^iPhone") or string.find(model, "^iPod") then return "phone" end
+        return "other"
+    end
+    if platform == "android" then
+        -- Solar2D has no key for Android TV, so by model: Amazon's Fire TVs are AFT..., its tablets KF...
+        if string.lower(info("manufacturer") or "") == "amazon" then
+            if string.find(model, "^AFT") then return "tv" end
+            if string.find(model, "^KF") then return "tablet" end
+        end
+        if string.find(model, "TV", 1, true) or string.find(model, "^BRAVIA")
+            or string.find(model, "^Chromecast") then
+            return "tv"
+        end
+        return androidSize(info) or "other"
+    end
+    return "other"      -- a browser (it could be on anything), a Switch, something new
+end
+
 local function readDevice()
     local function info(key)
         local ok, v = pcall(system.getInfo, key)
@@ -1075,8 +1357,9 @@ local function readDevice()
     if platform == "android" and model and string.find(model, "Quest", 1, true) then
         platform = "quest"
     end
+    local known, deviceType = pcall(typeOf, raw, platform, model, info)
     return platform, info("platformVersion"), model, info("appVersionString"), info("environment"),
-        info("targetAppStore")
+        info("targetAppStore"), known and deviceType or "other"
 end
 
 -- Where the build is sold, unless the store option says otherwise: what Solar2D's targetAppStore
@@ -1107,7 +1390,7 @@ local function start(appId, options)
     end
 
     local t = now()
-    local platform, osVersion, model, appVersion, environment, target = readDevice()
+    local platform, osVersion, model, appVersion, environment, target, deviceType = readDevice()
     local baseUrl = DEFAULT_BASE_URL
     if type(options.baseUrl) == "string" and options.baseUrl ~= "" then
         baseUrl = string.gsub(options.baseUrl, "/+$", "")
@@ -1126,6 +1409,7 @@ local function start(appId, options)
         debug = options.debug == true,
         version = cut(appVersion, 32),
         platform = platform,
+        deviceType = deviceType,
         store = store,
         os = osVersion and cut(osVersion, 32) or nil,
         model = model and cut(model, 64) or nil,
@@ -1155,6 +1439,7 @@ local function start(appId, options)
         if st.kidsSafe == false and type(st.fg.trail) == "table" and #st.fg.trail > 0 then
             c.trail = st.fg.trail
         end
+        if st.kidsSafe == false then c.session = st.fg.session end
         addCrash(c, t, true)
     end
 
@@ -1162,9 +1447,10 @@ local function start(appId, options)
         st.firstDay = dayOf(t)
         st.newDone = false
     end
-    st.fg = { version = S.version, at = t }
-    S.fgStart = t
     countSession(t)
+    startSession(t)
+    st.fg = { version = S.version, at = t, session = S.session.id }
+    S.fgStart = t
 
     if not hooked and Runtime and Runtime.addEventListener then
         Runtime:addEventListener("system", onSystem)
@@ -1173,8 +1459,8 @@ local function start(appId, options)
     end
 
     saveState()
-    log("started: " .. S.platform .. ", " .. S.store .. ", app " .. S.version .. ", " .. S.baseUrl ..
-        (S.dev and " (dev: not counted as usage)" or ""))
+    log("started: " .. S.platform .. ", " .. S.deviceType .. ", " .. S.store .. ", app " .. S.version ..
+        ", " .. S.baseUrl .. (S.dev and " (dev: not counted as usage)" or ""))
     send()
     return true
 end
@@ -1187,7 +1473,9 @@ local function track(name)
     local clean = cleanName(name)
     if not clean then return end
     if clean ~= name then log('event name "' .. tostring(name) .. '" sent as "' .. clean .. '"') end
-    countEvent(usageFor(dayOf(now())), clean)
+    local t = now()
+    countEvent(usageFor(dayOf(t)), clean)
+    listEvent(clean, t)
     if S.state.kidsSafe == false then
         S.trail[#S.trail + 1] = clean
         if #S.trail > MAX_TRAIL then table.remove(S.trail, 1) end
@@ -1308,23 +1596,13 @@ local function imageUrl(promo, scale)
     return above or below
 end
 
--- Two 31-bit hashes of the text, as 16 hex digits (plain arithmetic: Lua 5.1 has no bit operators).
-local function hashText(s)
-    local a, b = 5381, 52711
-    for i = 1, #s do
-        local c = string.byte(s, i)
-        a = (a * 33 + c) % 2147483647
-        b = (b * 131 + c) % 2147483629
-    end
-    return string.format("%08x%08x", a, b)
-end
-
 -- An image address never changes what it holds (its "v" changes instead), so the file is named by it.
 local function imageFileName(url)
     local path = string.match(url, "^[^?#]*")
     local ext = string.lower(string.match(path, "%.(%w+)$") or "")
     if not IMAGE_TYPES[ext] then ext = "png" end
-    return "chartscout_promo_" .. hashText(url) .. "." .. ext
+    local a, b = hashPair(url)
+    return string.format("chartscout_promo_%08x%08x.%s", a, b, ext)
 end
 
 local function cachePath(name)
@@ -1419,7 +1697,8 @@ function M.init(appId, options)
     return result
 end
 
--- Counts one of the app's own events, e.g. chartscout.track("level_complete").
+-- Counts one of the app's own events, e.g. chartscout.track("level_complete"), and lists it in the
+-- session with its time.
 function M.track(name)
     local ok, err = pcall(track, name)
     if not ok then log("track failed: " .. tostring(err)) end

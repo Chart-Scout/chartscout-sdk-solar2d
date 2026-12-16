@@ -335,6 +335,12 @@ function env.reset()
         model = "Pixel 8",
         appVersionString = "1.4.2",
         environment = "device",
+        manufacturer = "Google",
+        androidDisplayWidthInInches = 2.55,     -- 1080 x 2400 pixels
+        androidDisplayHeightInInches = 5.67,
+        androidDisplayXDpi = 423,
+        androidDisplayYDpi = 423,
+        androidDisplayApproximateDpi = 420,
     }
     env.now = env.utc(2026, 12, 9, 12, 0, 0)    -- a Wednesday
     package.loaded.chartscout = nil

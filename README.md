@@ -1,8 +1,8 @@
 # ChartScout SDK for Solar2D
 
-Usage counts, crash reports, remote settings and cross-promotion for your Solar2D (formerly Corona
-SDK) app, with [ChartScout](https://chartscout.com). No identifiers of any kind, so it is safe for
-kids' apps.
+Usage counts, a log of sessions, crash reports, remote settings and cross-promotion for your Solar2D
+(formerly Corona SDK) app, with [ChartScout](https://chartscout.com). Nothing it sends identifies a
+device or a person, so it is made to be safe for kids' apps.
 
 One Lua file, Lua 5.1, no plugins or native code needed.
 
@@ -42,9 +42,13 @@ chartscout.track("store_opened")
 Names are 1 to 40 of `A-Z a-z 0-9 _ . : -` (other characters become `_`). Up to 49 names a day get
 their own count; any more are counted under `other`.
 
+Each event is also listed in its session with its time, so you can see in ChartScout what happened in
+each session and in what order. The first 500 events of a session are listed; later ones are only
+counted. Never put anything about a person in an event name.
+
 ## Remote settings
 
-Change values in ChartScout without an app update. Settings are fetched when the app starts and
+Change values in ChartScout without an app update. Settings are fetched when a session starts and
 kept on the device, so they can be read straight after `init`, even offline.
 
 ```lua
@@ -66,7 +70,7 @@ values and switches of features already in your app, never for new code.
 ## Cross-promotion
 
 Show your other apps (or your website or shop) in this one. Set the promos up in ChartScout on the
-**Usage & crashes** page, **Cross-promo** tab. They come with ChartScout's answer when the app starts
+**Usage & crashes** page, **Cross-promo** tab. They come with ChartScout's answer when a session starts
 and are kept on the device, so they can be read straight after `init`, even offline.
 
 ```lua
@@ -132,9 +136,11 @@ The same error (type and stack) within 10 seconds is counted once.
 
 ## Sending
 
-The SDK sends when the app starts, when it goes to the background (at most every 5 minutes, or
-whenever a crash is waiting) and right after an unhandled error. Everything is written to the
-device first and removed only after ChartScout has received it, so nothing is lost offline.
+The SDK sends when a session starts (the app starts, or comes back after 30 minutes or more away), when
+the app goes to the background (at most every 5 minutes, or whenever a crash is waiting) and right
+after an unhandled error. After a failed send it waits at least a minute. Everything is written to the
+device first and removed only after ChartScout has received it, so nothing is lost offline (up to 31
+days of usage, 20 sessions and 20 crashes; past that, the oldest go).
 `chartscout.flush()` sends now; you rarely need it.
 
 ## What it collects
@@ -142,23 +148,31 @@ device first and removed only after ChartScout has received it, so nothing is lo
 - **Usage**, per UTC day and app version: whether this device was active that day, week and month
   (0 or 1), whether it is a new install, days since install, sessions, seconds in the foreground,
   counts of your own events, and how often each of your promos was shown and tapped.
+- **Sessions**, one record each: when it started, app and OS version, seconds in the foreground, and
+  your own events in order with their times. Each record has a random ID that puts the session's pieces
+  together (it is sent when it starts and again as it goes on). The ID is made when the session starts,
+  not from anything about the device, and is thrown away with the session; the next one gets another.
 - **Crashes and errors**: time, app version, type, message and stack.
-- **Device**: platform (iOS, Android, Quest, Windows, macOS, ...), OS version, and the store the build
-  is for.
-- **Only when the app is not marked kids-safe in ChartScout**: the device model, and the last 20
-  event names before a crash.
+- **Device**: platform (iOS, Android, Quest, Windows, macOS, ...), type (phone, tablet, headset, TV,
+  computer or other), OS version, and the store the build is for. The type is worked out on the device;
+  the screen size and maker it looks at for that are not sent.
+- **Only when the app is not marked kids-safe in ChartScout**: the device model, and with a crash, the
+  last 20 event names before it and the ID of the session it happened in.
 
 ## What it doesn't
 
-- No device ID, advertising ID, install ID or user ID. Each device keeps its own counts and flags and
-  sends only those, so nothing can tie two sends to one device or person.
+- No device ID, advertising ID, install ID or user ID. Sends from the same session can be tied
+  together, by the session's random ID. No ID ties one session to another, or to a device or person.
+  (One request can hold the end of one session and the start of the next, or several sessions that
+  waited offline; nothing in their records says so.)
 - No IP address is kept by ChartScout.
-- Apps marked kids-safe send no device model and no event trail, and ChartScout keeps no country for
-  them. Until the SDK first hears from ChartScout it acts as kids-safe.
+- Apps marked kids-safe send no device model, and no event trail or session ID with a crash, and
+  ChartScout keeps no country for them. They do send the type of device and the session records
+  above. Until the SDK first hears from ChartScout it acts as kids-safe.
 
-It stores two small files in the app's Documents directory: `chartscout_state.json` and
-`chartscout_settings.json` (remote settings, promos and links), and promo images you load in the
-Caches directory.
+It stores two small files in the app's Documents directory: `chartscout_state.json` (what waits to be
+sent) and `chartscout_settings.json` (remote settings, promos and links), and promo images you load
+in the Caches directory.
 
 ## Store privacy forms
 
@@ -167,7 +181,8 @@ For ChartScout itself (add whatever your other SDKs collect):
 - **App Store privacy label**: Crash Data and Product Interaction, used for Analytics, **not linked
   to the user** and **not used for tracking**.
 - **Google Play data safety**: App info and performance > Crash logs, and App activity > App
-  interactions; collected, not shared, encrypted in transit, used for Analytics. No identifiers.
+  interactions; collected, not shared, encrypted in transit, used for Analytics. The
+  session ID is random and thrown away with the session, so it isn't a device or user ID.
 - **Apple privacy manifest** (iOS builds): add Crash Data and Product Interaction to your app's
   manifest, **not linked**, **not used for tracking**, for Analytics. ChartScout's Lua code calls
   none of Apple's required-reason APIs.

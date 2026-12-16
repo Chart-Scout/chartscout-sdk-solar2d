@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.0 - 2026-12-16
+
+- Sessions: ChartScout now gets a record of each session, for its history log: when it started, app and
+  OS version, seconds in the foreground, and the events tracked in it with their times (the first 500).
+  Each session has a random ID, made when it starts, not made from anything about the device, and
+  thrown away with it: two sessions never share one. Sent for kids-safe apps too.
+- The type of device (phone, tablet, headset, TV, computer or other) is sent on every request, for
+  kids-safe apps too. The device model is still left out for those.
+- Coming back after 30 minutes or more away starts a new session, as before, and now also sends at
+  once, like an app start.
+- Crashes and errors name the session they happened in, except in kids-safe apps.
+- Up to 20 sessions wait on the device while it is offline. Anything SDK 1.1.0 had waiting is kept.
+
 ## 1.1.0 - 2026-12-12
 
 - Development runs (the Simulator, `dev = true`) keep their own files (`chartscout_dev_state.json`,

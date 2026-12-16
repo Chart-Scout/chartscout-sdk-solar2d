@@ -54,6 +54,10 @@ local function crashesOf(r)
     return (r.data and r.data.crashes) or {}
 end
 
+local function sessionsOf(r)
+    return (r.data and r.data.sessions) or {}
+end
+
 local DAY = 86400
 
 ---------------------------------------------------------------------------------------------------
@@ -68,9 +72,12 @@ test("first start sends one request in the protocol's shape", function()
     eq(r.method, "POST", "method")
     eq(r.params.headers["Content-Type"], "application/json", "content type")
     eq(r.params.timeout, 15, "timeout")
-    eq(r.body, '{"appId":"csa_k3v9q2m8x4w7r1t6p5z0","sdk":"solar2d/1.1.0","app":{"version":"1.4.2"},' ..
-        '"device":{"platform":"android","os":"14"},"store":"googleplay","usage":[{"day":"2026-12-09","version":"1.4.2",' ..
-        '"active":1,"week":1,"month":1,"new":1,"age":0,"sessions":1,"seconds":0}]}', "body")
+    local id = sessionsOf(r)[1].id
+    eq(r.body, '{"appId":"csa_k3v9q2m8x4w7r1t6p5z0","sdk":"solar2d/1.2.0","app":{"version":"1.4.2"},' ..
+        '"device":{"platform":"android","type":"phone","os":"14"},"store":"googleplay","usage":[{"day":"2026-12-09","version":"1.4.2",' ..
+        '"active":1,"week":1,"month":1,"new":1,"age":0,"sessions":1,"seconds":0}],' ..
+        '"sessions":[{"id":"' .. id .. '","start":"2026-12-09T12:00:00Z","version":"1.4.2","os":"14",' ..
+        '"seconds":0,"total":0,"from":0,"events":[]}]}', "body")
 end)
 
 test("dev: sent from the Simulator and with the dev option, not otherwise", function()
@@ -79,7 +86,7 @@ test("dev: sent from the Simulator and with the dev option, not otherwise", func
     check(not string.find(env.requests[1].body, '"dev"', 1, true), "no dev key")
     env.launch({ dev = true })
     eq(env.requests[1].data.dev, true, "the dev option")
-    check(string.find(env.requests[1].body, '^{"appId":"csa_k3v9q2m8x4w7r1t6p5z0","sdk":"solar2d/1.1.0","dev":true,'),
+    check(string.find(env.requests[1].body, '^{"appId":"csa_k3v9q2m8x4w7r1t6p5z0","sdk":"solar2d/1.2.0","dev":true,'),
         "top-level field: " .. env.requests[1].body)
 
     env.reset()
@@ -280,6 +287,382 @@ test("foreground time is split at UTC midnight", function()
     eq(#usage, 2, "entries")
     eq({ usage[1].day, usage[1].seconds, usage[1].active }, { "2026-12-09", 600, 0 }, "before midnight")
     eq({ usage[2].day, usage[2].seconds, usage[2].active, usage[2].age }, { "2026-12-10", 600, 1, 1 }, "after midnight")
+end)
+
+---------------------------------------------------------------------------------------------------
+-- Sessions
+
+test("a session is sent when it starts: random ID, start, version, OS and no events; also kids-safe", function()
+    env.launch()
+    local r = env.requests[1]
+    eq(r.data.device.type, "phone", "device type")
+    eq(r.data.device.os, "14", "device OS")
+    eq(r.data.device.model, nil, "no model while kids-safe")
+    eq(#sessionsOf(r), 1, "sessions")
+    local s = sessionsOf(r)[1]
+    eq(#s.id, 16, "ID length")
+    check(string.find(s.id, "^[a-z0-9]+$"), "ID characters: " .. s.id)
+    eq({ s.start, s.version, s.os }, { "2026-12-09T12:00:00Z", "1.4.2", "14" }, "start, version, OS")
+    eq({ s.seconds, s.total, s.from }, { 0, 0, 0 }, "counts")
+    check(string.find(r.body, '"events":[]}]', 1, true), "events is an empty list: " .. r.body)
+end)
+
+test("session IDs: new on every start, with or without the system's random bytes; math.random left alone", function()
+    local realRandom, realSeed = math.random, math.randomseed
+    math.random = function() error("math.random used") end
+    math.randomseed = function() error("math.randomseed used") end
+    local ok, err = pcall(function()
+        local seen = {}
+        for i = 1, 200 do                    -- the same second and the same clock every time
+            env.reset()
+            env.launch()
+            local id = sessionsOf(env.requests[1])[1].id
+            check(not seen[id], "the same ID twice at start " .. i)
+            check(#id == 16 and string.find(id, "^[a-z0-9]+$"), "ID: " .. id)
+            seen[id] = true
+        end
+        env.reset()
+        env.files["/dev/urandom"] = "\0\1\35\36\252\255" .. string.rep("\37", 58)
+        env.launch()
+        eq(sessionsOf(env.requests[1])[1].id, "ab9a" .. string.rep("b", 12), "from the random bytes")
+        env.files["/dev/urandom"] = "short"
+        env.launch()
+        eq(#sessionsOf(env.requests[1])[2].id, 16, "too few bytes: the SDK's own")
+    end)
+    math.random, math.randomseed = realRandom, realSeed
+    check(ok, err)
+end)
+
+test("a session comes in pieces: new events from where the last piece ended, totals so far", function()
+    local cs = env.launch()
+    local id = sessionsOf(env.requests[1])[1].id
+    env.ok(env.requests[1])
+    env.advance(12)
+    cs.track("level_start")
+    env.advance(232)
+    cs.track("Store opened!")
+    env.advance(76)
+    env.suspend()
+    local s = sessionsOf(env.last())[1]
+    eq({ s.id, s.start }, { id, "2026-12-09T12:00:00Z" }, "the same session")
+    eq({ s.seconds, s.total, s.from }, { 320, 2, 0 }, "first events")
+    eq(s.events, { { "level_start", 12 }, { "Store_opened_", 244 } }, "events with their seconds")
+    env.ok(env.last())
+
+    env.advance(60)
+    env.resume()
+    cs.track("level_start")
+    env.advance(300)
+    env.suspend()
+    s = sessionsOf(env.last())[1]
+    eq(#env.requests, 3, "requests")
+    eq({ s.id, s.seconds, s.total, s.from }, { id, 620, 3, 2 }, "next piece")
+    eq(s.events, { { "level_start", 380 } }, "seconds by the clock, time away included")
+    env.ok(env.last())
+    local kept = env.state().sessions[1]
+    eq({ kept.from, kept.events }, { 3, "" }, "sent events aren't kept")
+    eq(usageOf(env.requests[3])[1].events, { level_start = 1 }, "counted in usage too")
+
+    env.advance(60)
+    env.launch()
+    eq(#sessionsOf(env.requests[1]), 1, "nothing left of the old session")
+    check(sessionsOf(env.requests[1])[1].id ~= id, "a new ID on the next start")
+    eq(#env.state().sessions, 1, "the old one is forgotten")
+end)
+
+test("a failed send changes nothing: the same piece goes again, with what came since", function()
+    local cs = env.launch()
+    env.ok(env.requests[1])
+    cs.track("a")
+    cs.flush()
+    eq(sessionsOf(env.last())[1].events, { { "a", 0 } }, "first try")
+    env.offline(env.last())
+    env.advance(61)
+    cs.track("b")
+    cs.flush()
+    local s = sessionsOf(env.last())[1]
+    eq({ s.from, s.total }, { 0, 2 }, "the same from")
+    eq(s.events, { { "a", 0 }, { "b", 61 } }, "both")
+    env.respond(env.last(), 503, "")
+    env.advance(61)
+    env.quit()
+    env.launch()                                  -- and after a restart
+    s = sessionsOf(env.requests[1])
+    eq(#s, 2, "the old session and the new one, oldest first")
+    eq({ s[1].from, s[1].seconds, s[1].events }, { 0, 122, { { "a", 0 }, { "b", 61 } } }, "the old one")
+    eq({ s[2].from, s[2].events }, { 0, {} }, "the new one")
+    env.ok(env.requests[1])
+    eq(#env.state().sessions, 1, "the old one is forgotten once sent")
+end)
+
+test("events tracked while a request is on its way are in the next piece", function()
+    local cs = env.launch()
+    env.ok(env.requests[1])
+    cs.track("a")
+    cs.track("b")
+    cs.flush()
+    local r = env.last()
+    env.advance(3)
+    cs.track("c")
+    cs.track("a")
+    env.ok(r)
+    cs.flush()
+    local s = sessionsOf(env.last())[1]
+    eq({ s.from, s.total, s.seconds }, { 2, 4, 3 }, "after the two sent")
+    eq(s.events, { { "c", 3 }, { "a", 3 } }, "none lost, none twice")
+end)
+
+test("400 drops the piece; the next one starts after it", function()
+    local cs = env.launch()
+    cs.track("a")
+    env.respond(env.requests[1], 400, { error = "bad" })
+    cs.flush()
+    env.respond(env.last(), 400, { error = "bad" })
+    cs.track("b")
+    cs.flush()
+    local s = sessionsOf(env.last())[1]
+    eq({ s.from, s.total, s.events }, { 1, 2, { { "b", 0 } } }, "next piece")
+end)
+
+test("at most 500 events listed per session; later ones only add to the total", function()
+    local cs = env.launch()
+    env.ok(env.requests[1])
+    for _ = 1, 300 do cs.track("first") end
+    cs.flush()
+    env.ok(env.last())
+    for _ = 1, 300 do cs.track("second") end
+    cs.flush()
+    local s = sessionsOf(env.last())[1]
+    eq({ s.from, s.total, #s.events }, { 300, 600, 200 }, "up to 500")
+    env.ok(env.last())
+    cs.track("third")
+    cs.flush()
+    s = sessionsOf(env.last())[1]
+    eq({ s.from, s.total, s.events }, { 500, 601, {} }, "past 500")
+end)
+
+test("at most 20 sessions waiting (oldest go) and per request, oldest first", function()
+    local ids = {}
+    for i = 1, 25 do
+        env.launch()
+        local list = sessionsOf(env.requests[1])
+        ids[i] = list[#list].id
+        env.offline(env.requests[1])
+        env.quit()
+        env.advance(60)
+    end
+    eq(#env.state().sessions, 20, "waiting")
+    env.launch()
+    local list = sessionsOf(env.requests[1])
+    eq(#list, 20, "in the request")
+    eq(list[1].id, ids[7], "the oldest went")
+    eq(list[19].id, ids[25], "oldest first")
+    env.ok(env.requests[1])
+    eq(#env.requests, 1, "nothing left")
+    eq(#env.state().sessions, 1, "only the running one is kept")
+end)
+
+test("sessions stay within 64 KB: part of a session's events, the rest in the next requests", function()
+    local sent = {}
+    local name = string.rep("n", 40)
+    local cs
+    for _ = 1, 4 do
+        cs = env.launch()
+        env.offline(env.requests[1])
+        for _ = 1, 500 do cs.track(name) end
+        env.quit()
+        env.advance(61)
+    end
+    cs = env.launch()
+    local partial = false
+    while true do
+        local r = env.last()
+        check(#r.body <= 64000, "body is " .. #r.body .. " bytes")
+        for _, s in ipairs(sessionsOf(r)) do
+            eq(s.from, sent[s.id] or 0, "from")
+            sent[s.id] = (sent[s.id] or 0) + #s.events
+            if #s.events > 0 and #s.events < 500 then partial = true end
+        end
+        local n = #env.requests
+        check(n < 10, "ends")
+        env.ok(r)
+        if #env.requests == n then break end
+    end
+    eq({ #env.requests, partial, count(sent) }, { 2, true, 5 }, "two requests, one session split")
+    local total = 0
+    for _, n in pairs(sent) do total = total + n end
+    eq(total, 2000, "every event once")
+    eq(#env.state().sessions, 1, "the finished ones are forgotten")
+end)
+
+test("413 halves a session's events too", function()
+    local cs = env.launch()
+    env.ok(env.requests[1])
+    for i = 1, 8 do cs.track("e" .. i) end
+    cs.flush()
+    eq(#sessionsOf(env.last())[1].events, 8, "first try")
+    env.respond(env.last(), 413, { error = "too large" })
+    local got, n = {}, #env.requests
+    while true do
+        local r = env.last()
+        for _, s in ipairs(sessionsOf(r)) do
+            eq(s.from, #got, "from")
+            check(#s.events <= 4, "at most half")
+            for _, e in ipairs(s.events) do got[#got + 1] = e[1] end
+        end
+        n = #env.requests
+        check(n < 10, "ends")
+        env.ok(r)
+        if #env.requests == n then break end
+    end
+    eq(table.concat(got, " "), "e1 e2 e3 e4 e5 e6 e7 e8", "all, in order")
+
+    -- one item a request: still every event, and it comes to an end
+    cs.track("x")
+    cs.track("y")
+    cs.flush()
+    env.respond(env.last(), 413, "")
+    n = #env.requests
+    for _ = 1, 10 do env.ok(env.last()) end
+    eq(#env.requests, n + 2, "the usage, x, y")
+    eq({ env.state().sessions[1].events, env.state().sessions[1].from }, { "", 10 }, "nothing left")
+end)
+
+test("back after 30 minutes: a new session, sent at once", function()
+    local cs = env.launch()
+    local id = sessionsOf(env.requests[1])[1].id
+    env.ok(env.requests[1])
+    env.advance(60)
+    cs.track("a")
+    env.suspend()
+    eq(#env.requests, 1, "not sent when going to the background, a minute after the last send")
+    env.advance(29 * 60)
+    env.resume()
+    eq(#env.requests, 1, "back after 29 minutes: nothing new to say")
+    env.suspend()
+    env.advance(30 * 60)
+    eq(#env.requests, 2, "30 minutes after the last send: sent, but never answered")
+    env.resume()
+    local r = env.last()
+    local s = sessionsOf(r)
+    eq({ #env.requests, #s, s[1].id }, { 3, 2, id }, "sent at once, after the old one's last piece")
+    check(s[#s].id ~= id, "a new ID")
+    eq({ s[#s].start, s[#s].total, s[#s].seconds, s[#s].from }, { "2026-12-09T13:00:00Z", 0, 0, 0 }, "the new one")
+    eq({ r.data.device.type, r.data.device.os, r.data.app.version }, { "phone", "14", "1.4.2" }, "device, OS, version")
+    env.ok(r)
+    cs.track("b")
+    cs.flush()
+    s = sessionsOf(env.last())
+    eq({ #s, s[1].total, s[1].events }, { 1, 1, { { "b", 0 } } }, "events go to the new one")
+end)
+
+test("back after 30 minutes: the old session's last piece goes along, and a failed send's wait is kept", function()
+    local cs = env.launch()
+    env.ok(env.requests[1])
+    env.advance(60)
+    cs.track("a")
+    env.suspend()                                 -- too soon after the last send
+    env.advance(1800)
+    env.resume()
+    local s = sessionsOf(env.last())
+    eq(#env.requests, 2, "sent at once")
+    eq({ #s, s[1].seconds, s[1].events }, { 2, 60, { { "a", 60 } } }, "the old one's last piece")
+    env.ok(env.last())
+    eq(#env.state().sessions, 1, "then forgotten")
+
+    env.advance(400)
+    env.suspend()
+    local r = env.last()
+    env.advance(1790)
+    env.offline(r)                                -- fails just before the app comes back
+    env.advance(20)
+    env.resume()
+    eq(#env.requests, 3, "within a minute of a failed send: waits")
+    eq(#env.state().sessions, 2, "both kept")
+end)
+
+test("crashes carry the session's ID, but not while kids-safe", function()
+    local cs = env.launch()
+    local id = sessionsOf(env.requests[1])[1].id
+    cs.reportError("before the first answer")
+    env.ok(env.requests[1], { kidsSafe = false })
+    env.advance(5)
+    env.luaError("boom", "main.lua:1")
+    local crashes = crashesOf(env.last())
+    eq({ crashes[1].session, crashes[2].session }, { nil, id }, "only once known not to be kids-safe")
+    eq(sessionsOf(env.last())[1].seconds, 5, "the session's seconds so far go along")
+    env.offline(env.last())
+    cs.reportError("another")
+    eq(env.state().crashes[3].session, id, "stored")
+
+    env.advance(61)
+    cs.flush()
+    env.respond(env.last(), 413, "")              -- some crashes go, the others are still waiting
+    env.ok(env.last(), { kidsSafe = true })
+    check(not string.find(env.files[env.STATE], '"trail"', 1, true), "no trail stored")
+    for _, c in ipairs(env.state().crashes) do eq(c.session, nil, "forgotten when it turns out kids-safe") end
+    for _, c in ipairs(crashesOf(env.last())) do eq(c.session, nil, "not sent") end
+    cs.reportError("kids-safe now")
+    env.advance(1)
+    cs.flush()
+    check(not string.find(env.last().body, '"session":', 1, true), "never while kids-safe")
+end)
+
+test("an exit crash carries the ID of the session that was running, but not while kids-safe", function()
+    local cs = env.launch()
+    local id = sessionsOf(env.requests[1])[1].id
+    env.ok(env.requests[1], { kidsSafe = false })
+    env.advance(90)
+    cs.track("a")
+    env.runTimers()                               -- saved; then killed
+    env.advance(600)
+    env.launch()
+    local r = env.requests[1]
+    eq({ crashesOf(r)[1].kind, crashesOf(r)[1].session }, { "exit", id }, "the old session's ID")
+    local s = sessionsOf(r)
+    eq({ #s, s[1].id, s[1].seconds, s[1].events }, { 2, id, 90, { { "a", 90 } } }, "its last piece, seconds as last saved")
+    check(s[2].id ~= id, "the new session")
+
+    env.ok(r, { kidsSafe = false })               -- a session with nothing left to send is still named
+    env.launch()
+    eq(crashesOf(env.requests[1])[1].session, s[2].id, "after everything was sent")
+
+    env.ok(env.requests[1], { kidsSafe = true })
+    env.launch()
+    eq({ crashesOf(env.requests[1])[1].kind, crashesOf(env.requests[1])[1].session }, { "exit", nil }, "kids-safe")
+end)
+
+test("a state saved by SDK 1.1.0 loads without loss", function()
+    env.files[env.STATE] = '{"v":1,"firstDay":20790,"lastDay":20796,"lastWeek":20793,"lastMonth":24323,' ..
+        '"newDone":true,"nextId":9,"kidsSafe":false,' ..
+        '"fg":{"version":"1.4.1","at":1796817600,"fatal":false,"trail":["menu"]},' ..
+        '"usage":[{"id":7,"day":"2026-12-08","version":"1.4.1","active":1,"week":0,"month":0,"new":0,"age":6,' ..
+        '"sessions":2,"seconds":75,"events":{"menu":3},"promos":{"Shapes":{"shown":2,"taps":1}}}],' ..
+        '"crashes":[{"id":8,"at":"2026-12-08T10:00:00Z","version":"1.4.1","kind":"error","fatal":false,' ..
+        '"type":"LuaError","message":"old","stack":"a.lua:1","trail":["menu"]}]}'
+    env.launch()
+    local r = env.requests[1]
+    local u = usageOf(r)[1]
+    eq({ u.day, u.version, u.active, u.age, u.sessions, u.seconds }, { "2026-12-08", "1.4.1", 1, 6, 2, 75 }, "usage")
+    eq({ u.events.menu, u.promos.Shapes.shown, u.promos.Shapes.taps }, { 3, 2, 1 }, "events and promos")
+    eq(usageOf(r)[2].new, 0, "not a new install")
+    eq(r.data.device.model, "Pixel 8", "kids-safe flag kept")
+    local crashes = crashesOf(r)
+    eq({ #crashes, crashes[1].message, crashes[1].session }, { 2, "old" }, "the waiting crash")
+    eq({ crashes[2].kind, crashes[2].version, crashes[2].trail }, { "exit", "1.4.1", { "menu" } }, "the exit crash")
+    eq(crashes[2].session, nil, "1.1.0 had no session IDs")
+    eq(#sessionsOf(r), 1, "only the new session")
+end)
+
+test("damaged sessions in the stored state don't break anything", function()
+    env.files[env.STATE] = '{"v":1,"sessions":["x",{"id":5},{"id":"abcdefghijklmnop"},' ..
+        '{"id":"abcdefghijklmnop","at":1796817600,"events":"a,1;b;","total":2},' ..
+        '{"id":"bbcdefghijklmnop","at":1796817600,"version":"1.4.2","events":{},"total":0}]}'
+    env.launch()
+    local s = sessionsOf(env.requests[1])
+    eq({ #s, s[1].total, s[1].events }, { 3, 2, {} }, "what can be read is sent")
+    env.ok(env.requests[1])
+    eq(#env.state().sessions, 1, "and gone")
 end)
 
 ---------------------------------------------------------------------------------------------------
@@ -615,13 +998,16 @@ test("413 sends half as many items", function()
     env.advance(61)
     cs.flush()
     local r = env.last()
-    eq(#crashesOf(r) + #usageOf(r), 6, "first try")
+    eq(#crashesOf(r) + #usageOf(r) + #sessionsOf(r), 7, "first try")
     env.respond(r, 413, { error = "too large" })
     r = env.last()
-    eq(#crashesOf(r) + #usageOf(r), 3, "half as many")
+    eq(#crashesOf(r) + #usageOf(r) + #sessionsOf(r), 3, "half as many")
     env.ok(r)
     r = env.last()
-    eq(#crashesOf(r) + #usageOf(r), 3, "the rest, still at most 3")
+    eq(#crashesOf(r) + #usageOf(r) + #sessionsOf(r), 3, "the rest, still at most 3")
+    env.ok(r)
+    r = env.last()
+    eq({ #crashesOf(r), #usageOf(r), #sessionsOf(r) }, { 0, 0, 1 }, "the session last")
     env.ok(r)
     eq(#env.state().crashes, 0, "all crashes sent")
 end)
@@ -729,6 +1115,49 @@ test("platform names and models", function()
     eq(deviceFor({ platform = "something-new" }).platform, "other", "unknown")
     d = deviceFor({ model = string.rep("m", 80), platformVersion = string.rep("9", 40) })
     eq({ #d.model, #d.os }, { 64, 32 }, "cut to 64 and 32")
+end)
+
+test("device types", function()
+    local function typeFor(info) return deviceFor(info).type end
+    local none = { androidDisplayWidthInInches = false, androidDisplayHeightInInches = false,
+        androidDisplayXDpi = false, androidDisplayYDpi = false, androidDisplayApproximateDpi = false }
+    local function android(model, w, h, dpi, approximate, manufacturer)
+        return typeFor({ model = model, manufacturer = manufacturer or "samsung",
+            androidDisplayWidthInInches = w, androidDisplayHeightInInches = h,
+            androidDisplayXDpi = dpi, androidDisplayYDpi = dpi, androidDisplayApproximateDpi = approximate })
+    end
+    eq(typeFor({ platform = "ios", model = "iPhone", architectureInfo = "iPhone15,2" }), "phone", "iPhone")
+    eq(typeFor({ platform = "ios", model = "iPad", architectureInfo = "iPad13,4" }), "tablet", "iPad")
+    eq(typeFor({ platform = "ios", model = "iPad", architectureInfo = "arm64" }), "tablet", "iPad, by model")
+    eq(typeFor({ platform = "ios", model = "iPhone", architectureInfo = "iPad13,4" }), "tablet",
+        "an iPhone app on an iPad")
+    eq(typeFor({ platform = "tvos", model = "Apple TV" }), "tv", "Apple TV")
+    eq(typeFor({ model = "Quest 3" }), "headset", "Quest")
+    eq(typeFor({ platform = "win32" }), "computer", "Windows")
+    eq(typeFor({ platform = "macos" }), "computer", "macOS")
+    eq(typeFor({ platform = "linux" }), "computer", "Linux")
+    eq(typeFor({ platform = "html5" }), "other", "a browser could be on anything")
+    eq(typeFor({ platform = "nx64" }), "other", "Switch")
+    eq(typeFor({}), "phone", "Android phone")
+    eq(android("SM-S928B", 2.88, 6.24, 500, 560), "phone", "a large phone")
+    eq(android("SM-S928B", 6.24, 2.88, 500, 560), "phone", "on its side")
+    eq(android("SM-X200", 5.5, 8.9, 220, 240), "tablet", "10 inch tablet")
+    eq(android("SM-X200", 8.9, 5.5, 220, 240), "tablet", "on its side")
+    eq(android("Nexus 7", 3.7, 5.9, 216, 213), "tablet", "7 inch tablet")
+    eq(android("Small tablet", 3.4, 5.4, 240, 213), "tablet", "by its dp alone")
+    eq(android("AFTMM", 6, 3.4, 320, 320, "Amazon"), "tv", "Fire TV")
+    eq(android("KFTRWI", 3.4, 5.4, 160, 240, "Amazon"), "tablet", "Fire tablet")
+    eq(android("SHIELD Android TV", 6, 3.4, 320, 320, "NVIDIA"), "tv", "Android TV")
+    eq(typeFor(none), "other", "an Android that doesn't say its size")
+
+    local realInfo = system.getInfo
+    system.getInfo = function(key)
+        if string.find(key, "^androidDisplay") then error("no such key") end
+        return env.info[key]
+    end
+    local ok, kind = pcall(typeFor, {})
+    system.getInfo = realInfo
+    eq({ ok, kind }, { true, "other" }, "getInfo failing")
 end)
 
 test("app version: appVersionString, the appVersion option, or 0", function()
